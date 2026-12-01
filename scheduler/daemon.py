@@ -13,7 +13,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 
 from resy.models import ResyCredentials, TimePreference
-from resy.client import ResyClient
+from resy.client import ResyClient, ResyProtectionTriggered
 from providers.opentable_web import (
     OpenTableChallenge,
     OpenTableUserActionRequired,
@@ -34,6 +34,7 @@ from config import (
     OPENTABLE_WEB_HEADLESS,
     OPENTABLE_WEB_PROFILE_DIR,
     RESY_AUTOMATION_ENABLED,
+    RESY_MAX_ACTIVE_WATCHES,
 )
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,8 @@ class SchedulerDaemon:
                 else None
             )
 
+            resy_checked_this_tick = 0
+
             for monitor in monitors:
                 active_ids = {m.id for m in self.db.get_active_monitors()}
                 if monitor.id not in active_ids:
@@ -325,6 +328,20 @@ class SchedulerDaemon:
 
                 provider = (getattr(restaurant, "provider", None) or "resy").lower()
 
+                if (
+                    provider == "resy"
+                    and resy_checked_this_tick >= RESY_MAX_ACTIVE_WATCHES
+                ):
+                    self._cache_monitor_availability(
+                        monitor,
+                        [],
+                        error=(
+                            "Resy watch deferred by account-protection limit "
+                            f"({RESY_MAX_ACTIVE_WATCHES} per polling cycle)."
+                        ),
+                    )
+                    continue
+
                 try:
                     if provider == "opentable":
                         self._check_opentable_monitor(monitor, restaurant)
@@ -341,11 +358,23 @@ class SchedulerDaemon:
                                 monitor, [], error="Resy account is not connected."
                             )
                             continue
+                        resy_checked_this_tick += 1
                         self._check_monitor(resy_client, monitor)
                     else:
                         self._cache_monitor_availability(
                             monitor, [], error=f"Unsupported provider: {provider}"
                         )
+                except ResyProtectionTriggered as e:
+                    self._cache_monitor_availability(
+                        monitor,
+                        [],
+                        error=f"Resy account protection paused requests: {e}",
+                    )
+                    logger.warning(
+                        f"Resy protection circuit breaker triggered on monitor "
+                        f"{monitor.id}: {e}"
+                    )
+                    break
                 except Exception as e:
                     logger.error(
                         f"Error checking {provider} monitor {monitor.id}: {e}"
@@ -780,8 +809,14 @@ class SchedulerDaemon:
             return {"status": "error", "message": "Resy is not connected."}
 
         with ResyClient(credentials) as client:
-            for monitor in monitors:
-                self._check_monitor(client, monitor)
+            for monitor in monitors[:RESY_MAX_ACTIVE_WATCHES]:
+                try:
+                    self._check_monitor(client, monitor)
+                except ResyProtectionTriggered as exc:
+                    return {
+                        "status": "error",
+                        "message": f"Resy account protection paused requests: {exc}",
+                    }
                 refreshed = next(
                     (m for m in self.db.get_monitors() if m.id == monitor.id),
                     None,
