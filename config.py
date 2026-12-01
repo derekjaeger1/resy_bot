@@ -22,6 +22,16 @@ RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"
 # Account-protection kill switch. Defaults OFF after Resy's final warning.
 RESY_AUTOMATION_ENABLED = os.getenv("RESY_AUTOMATION_ENABLED", "false").lower() in {"1", "true", "yes"}
 
+# Non-evasive account-protection controls. These reduce request volume and
+# fail closed on server signals; they do not attempt to disguise automation.
+RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS = float(
+    os.getenv("RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS", "2.0")
+)
+RESY_FIND_CACHE_SECONDS = float(os.getenv("RESY_FIND_CACHE_SECONDS", "10"))
+RESY_BACKOFF_BASE_SECONDS = float(os.getenv("RESY_BACKOFF_BASE_SECONDS", "30"))
+RESY_MAX_BACKOFF_SECONDS = float(os.getenv("RESY_MAX_BACKOFF_SECONDS", "900"))
+RESY_MAX_ACTIVE_WATCHES = int(os.getenv("RESY_MAX_ACTIVE_WATCHES", "5"))
+
 SNIPE_WINDOW_SECONDS = int(os.getenv("SNIPE_WINDOW_SECONDS", "10"))
 SNIPE_EARLY_WAKE_SECONDS = int(os.getenv("SNIPE_EARLY_WAKE_SECONDS", "5"))
 PRE_POLL_SECONDS = float(os.getenv("PRE_POLL_SECONDS", "1"))
