@@ -1,6 +1,8 @@
 """Resy API client for making reservation requests."""
 
 import httpx
+import threading
+import time as time_module
 from typing import Optional
 from datetime import datetime, time
 
@@ -11,7 +13,16 @@ from .models import (
     ReservationRequest,
     TimePreference,
 )
-from config import RESY_API_BASE, REQUEST_TIMEOUT_SECONDS, USER_AGENT, RESY_API_KEY
+from config import (
+    RESY_API_BASE,
+    REQUEST_TIMEOUT_SECONDS,
+    USER_AGENT,
+    RESY_API_KEY,
+    RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS,
+    RESY_FIND_CACHE_SECONDS,
+    RESY_BACKOFF_BASE_SECONDS,
+    RESY_MAX_BACKOFF_SECONDS,
+)
 
 
 class ResyClientError(Exception):
@@ -26,6 +37,11 @@ class AuthenticationError(ResyClientError):
 
 class BookingError(ResyClientError):
     """Raised when booking fails."""
+    pass
+
+
+class ResyProtectionTriggered(ResyClientError):
+    """Raised when Resy signals that automation should stop/back off."""
     pass
 
 
@@ -165,9 +181,16 @@ def search_venues(query: str, location: str = "new york") -> list[dict]:
 class ResyClient:
     """Client for interacting with the Resy API."""
 
+    # One gate per process/account so multiple watches cannot create bursts.
+    _request_lock = threading.Lock()
+    _last_request_monotonic = 0.0
+    _cooldown_until_monotonic = 0.0
+    _backoff_level = 0
+
     def __init__(self, credentials: ResyCredentials):
         self.credentials = credentials
         self._client: Optional[httpx.Client] = None
+        self._find_cache: dict[tuple, tuple[float, list[Slot]]] = {}
 
     @property
     def client(self) -> httpx.Client:
@@ -193,10 +216,75 @@ class ResyClient:
             "Referer": "https://resy.com/",
         }
 
+    @classmethod
+    def _before_request(cls) -> None:
+        """Globally pace requests and honor any active cooldown."""
+        with cls._request_lock:
+            now = time_module.monotonic()
+            if now < cls._cooldown_until_monotonic:
+                wait_for = cls._cooldown_until_monotonic - now
+                raise ResyProtectionTriggered(
+                    f"Resy requests paused for {wait_for:.0f}s after a server protection signal."
+                )
+
+            elapsed = now - cls._last_request_monotonic
+            wait_for = RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS - elapsed
+            if wait_for > 0:
+                time_module.sleep(wait_for)
+
+            cls._last_request_monotonic = time_module.monotonic()
+
+    @classmethod
+    def _record_response(cls, response: httpx.Response) -> None:
+        """Back off aggressively on rate-limit/security/server signals."""
+        status = response.status_code
+
+        if status in {401, 403, 429}:
+            cls._backoff_level = min(cls._backoff_level + 1, 8)
+            cooldown = min(
+                RESY_BACKOFF_BASE_SECONDS * (2 ** (cls._backoff_level - 1)),
+                RESY_MAX_BACKOFF_SECONDS,
+            )
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    cooldown = max(cooldown, float(retry_after))
+                except (TypeError, ValueError):
+                    pass
+            cls._cooldown_until_monotonic = (
+                time_module.monotonic() + cooldown
+            )
+            raise ResyProtectionTriggered(
+                f"Resy returned HTTP {status}; automation paused for {cooldown:.0f}s."
+            )
+
+        if 500 <= status <= 599:
+            cls._backoff_level = min(cls._backoff_level + 1, 6)
+            cooldown = min(
+                RESY_BACKOFF_BASE_SECONDS * (2 ** (cls._backoff_level - 1)),
+                RESY_MAX_BACKOFF_SECONDS,
+            )
+            cls._cooldown_until_monotonic = (
+                time_module.monotonic() + cooldown
+            )
+            raise ResyProtectionTriggered(
+                f"Resy returned HTTP {status}; automation backed off for {cooldown:.0f}s."
+            )
+
+        if 200 <= status < 400:
+            cls._backoff_level = 0
+            cls._cooldown_until_monotonic = 0.0
+
+    def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+        self._before_request()
+        response = self.client.request(method, path, **kwargs)
+        self._record_response(response)
+        return response
+
     def test_credentials(self) -> bool:
         """Test if the credentials are valid by making a simple API call."""
         try:
-            response = self.client.get("/2/user")
+            response = self._request("GET", "/2/user")
             return response.status_code == 200
         except Exception:
             return False
@@ -233,7 +321,13 @@ class ResyClient:
             "venue_id": str(venue_id),
         }
 
-        response = self.client.get("/4/find", params=params)
+        cache_key = (str(venue_id), int(party_size), str(date))
+        cached = self._find_cache.get(cache_key)
+        now_mono = time_module.monotonic()
+        if cached and (now_mono - cached[0]) <= RESY_FIND_CACHE_SECONDS:
+            return list(cached[1])
+
+        response = self._request("GET", "/4/find", params=params)
 
         if response.status_code != 200:
             raise ResyClientError(f"Failed to find slots: {response.text}")
@@ -262,6 +356,7 @@ class ResyClient:
                 except Exception:
                     continue
 
+        self._find_cache[cache_key] = (time_module.monotonic(), list(slots))
         return slots
 
     def get_slot_details(self, slot: Slot) -> ReservationDetails:
@@ -281,7 +376,7 @@ class ResyClient:
             "party_size": slot.party_size,
         }
 
-        response = self.client.post("/3/details", json=data)
+        response = self._request("POST", "/3/details", json=data)
 
         if response.status_code not in (200, 201):
             raise ResyClientError(f"Failed to get slot details: {response.text}")
@@ -327,7 +422,7 @@ class ResyClient:
         headers = self._get_headers().copy()
         headers["Content-Type"] = "application/x-www-form-urlencoded"
 
-        response = self.client.post("/3/book", data=data, headers=headers)
+        response = self._request("POST", "/3/book", data=data, headers=headers)
 
         if response.status_code == 412:
             # Already have a reservation at this restaurant on this date
@@ -401,7 +496,7 @@ class ResyClient:
         """
         import re
 
-        response = self.client.get("/3/user/reservations")
+        response = self._request("GET", "/3/user/reservations")
 
         if response.status_code != 200:
             raise ResyClientError(f"Failed to get reservations: {response.text}")
@@ -473,7 +568,7 @@ class ResyClient:
 
         data = {"resy_token": resy_token}
 
-        response = self.client.post("/3/cancel", data=data, headers=headers)
+        response = self._request("POST", "/3/cancel", data=data, headers=headers)
 
         if response.status_code not in (200, 201, 204):
             error_msg = f"Failed to cancel reservation: {response.text}"
