@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 def _browser_runtime_check() -> None:
-    """Test local Chromium only; do not contact any reservation provider."""
+    """Test local Chromium and neutral HTTPS; do not contact reservation providers."""
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
@@ -62,6 +62,14 @@ def _browser_runtime_check() -> None:
                 page.set_content("<title>Runtime check</title>")
                 if page.title() != "Runtime check":
                     raise RuntimeError("Local browser rendering failed")
+                # A neutral HTTPS control distinguishes general browser/network
+                # faults from provider-specific failures. No provider is contacted.
+                try:
+                    response = page.goto("https://example.com/", wait_until="domcontentloaded", timeout=6000)
+                    protocol = page.evaluate("performance.getEntriesByType('navigation')[0]?.nextHopProtocol || 'unknown'")
+                    logger.info("Neutral HTTPS control: status=%s protocol=%s", response.status if response else None, protocol)
+                except Exception as exc:
+                    logger.warning("Neutral HTTPS control failed: %s", str(exc).splitlines()[0][:250])
             finally:
                 browser.close()
         logger.info("OpenTable local browser runtime check passed (no provider requests)")
