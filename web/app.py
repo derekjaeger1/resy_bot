@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -47,6 +48,25 @@ from storage.models import ReleasePattern, ReservationStatus, MonitorStatus
 WEB_DIR = Path(__file__).parent
 TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
+logger = logging.getLogger(__name__)
+
+
+def _browser_runtime_check() -> None:
+    """Test local Chromium only; do not contact any reservation provider."""
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, timeout=10000)
+            try:
+                page = browser.new_page()
+                page.set_content("<title>Runtime check</title>")
+                if page.title() != "Runtime check":
+                    raise RuntimeError("Local browser rendering failed")
+            finally:
+                browser.close()
+        logger.info("OpenTable local browser runtime check passed (no provider requests)")
+    except Exception as exc:
+        logger.error("OpenTable local browser runtime check failed: %s: %s", type(exc).__name__, str(exc).splitlines()[0][:300])
 
 
 def _session_secret() -> bytes:
@@ -226,6 +246,8 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
                     result_message="Cancelled stale or unverified drop boost; watch remains source of truth",
                 )
 
+        if OPENTABLE_WEB_ENABLED:
+            await asyncio.to_thread(_browser_runtime_check)
         if not daemon.is_running():
             daemon.start()
         try:
@@ -585,10 +607,12 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
                 )
                 return await asyncio.to_thread(client.search_restaurants, q)
             except OpenTableChallenge as exc:
+                logger.warning("OpenTable search stopped on provider access signal")
                 if not RESY_AUTOMATION_ENABLED:
                     raise HTTPException(503, detail=str(exc))
                 return []
-            except Exception:
+            except Exception as exc:
+                logger.error("OpenTable search failed: %s: %s", type(exc).__name__, str(exc).splitlines()[0][:300] if str(exc) else "no detail")
                 if not RESY_AUTOMATION_ENABLED:
                     raise HTTPException(503, detail="OpenTable search could not complete. No availability conclusion can be made.")
                 return []
