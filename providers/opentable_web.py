@@ -55,6 +55,30 @@ class OpenTableWebClient:
     def __init__(self, config: OpenTableWebConfig):
         self.config = config
 
+    def _pause_file(self) -> Path:
+        return Path(self.config.profile_dir) / ".provider-paused"
+
+    def _require_unpaused(self) -> None:
+        if self._pause_file().exists():
+            raise OpenTableChallenge(
+                "OpenTable automation is paused after an access or verification signal. "
+                "Use OpenTable directly until authorized access is available."
+            )
+
+    def _pause_on_challenge(self, message: str) -> None:
+        marker = self._pause_file()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch(exist_ok=True)
+        raise OpenTableChallenge(message)
+
+    def _navigate(self, page, url: str) -> None:
+        self._require_unpaused()
+        response = page.goto(url, wait_until="domcontentloaded")
+        if response and response.status in (401, 403, 429):
+            self._pause_on_challenge(
+                f"OpenTable returned HTTP {response.status}. Automated access paused."
+            )
+
     @staticmethod
     def reservation_url(
         restaurant_ref: int | str,
@@ -176,6 +200,7 @@ class OpenTableWebClient:
         if len(q) < 2:
             return []
 
+        self._require_unpaused()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -202,11 +227,11 @@ class OpenTableWebClient:
             page = context.new_page()
             page.set_default_timeout(self.config.timeout_ms)
             try:
-                page.goto(url, wait_until="domcontentloaded")
+                self._navigate(page, url)
                 page.wait_for_timeout(1600)
 
                 if self._challenge_present(page):
-                    raise OpenTableChallenge(
+                    self._pause_on_challenge(
                         "OpenTable requires normal verification before search can continue."
                     )
 
@@ -333,10 +358,10 @@ class OpenTableWebClient:
                     for slug in self._profile_slug_candidates(q):
                         profile_url = f"{self.base_url}/r/{slug}"
                         try:
-                            page.goto(profile_url, wait_until="domcontentloaded")
+                            self._navigate(page, profile_url)
                             page.wait_for_timeout(700)
                             if self._challenge_present(page):
-                                break
+                                self._pause_on_challenge("OpenTable verification required. Automated access paused.")
 
                             heading = ""
                             try:
@@ -369,6 +394,8 @@ class OpenTableWebClient:
                                     "provider": self.provider,
                                 })
                                 break
+                        except OpenTableChallenge:
+                            raise
                         except Exception:
                             continue
             finally:
@@ -412,6 +439,7 @@ class OpenTableWebClient:
         No anti-bot bypass is attempted. Secured/prepaid flows and verification
         challenges are surfaced as user-action-required so the watch can stay active.
         """
+        self._require_unpaused()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -436,11 +464,11 @@ class OpenTableWebClient:
             page.set_default_timeout(self.config.timeout_ms)
 
             try:
-                page.goto(url, wait_until="domcontentloaded")
+                self._navigate(page, url)
                 page.wait_for_timeout(1200)
 
                 if self._challenge_present(page):
-                    raise OpenTableChallenge(
+                    self._pause_on_challenge(
                         "OpenTable requested human verification for this session."
                     )
 
@@ -462,7 +490,7 @@ class OpenTableWebClient:
                         continue
 
                 if self._challenge_present(page):
-                    raise OpenTableChallenge(
+                    self._pause_on_challenge(
                         "OpenTable requested human verification during checkout."
                     )
 
@@ -548,7 +576,7 @@ class OpenTableWebClient:
                 page.wait_for_timeout(2200)
 
                 if self._challenge_present(page):
-                    raise OpenTableChallenge(
+                    self._pause_on_challenge(
                         "OpenTable requested human verification when confirming the reservation."
                     )
 
@@ -610,6 +638,7 @@ class OpenTableWebClient:
         This is intentionally a standard browser flow. It does not call or
         reverse-engineer OpenTable's private frontend APIs.
         """
+        self._require_unpaused()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -634,11 +663,11 @@ class OpenTableWebClient:
             page = context.pages[0] if context.pages else context.new_page()
             page.set_default_timeout(self.config.timeout_ms)
             try:
-                page.goto(url, wait_until="domcontentloaded")
+                self._navigate(page, url)
                 page.wait_for_timeout(1200)
 
                 if self._challenge_present(page):
-                    raise OpenTableChallenge(
+                    self._pause_on_challenge(
                         "OpenTable requires normal user verification or "
                         "re-authentication for this browser session."
                     )
