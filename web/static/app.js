@@ -31,7 +31,14 @@ function setupVenueSearch(){
       try{
         const r=await fetch('/api/venues/search?q='+encodeURIComponent(q));
         const items=await r.json();
+        if(input.value.trim()!==q||providerVenueId.value)return;
         results.innerHTML='';
+        if(!r.ok||!Array.isArray(items)){
+          const notice=document.createElement('div');
+          notice.className='search-item';
+          notice.textContent=items.detail||'Restaurant search unavailable.';
+          results.appendChild(notice);results.style.display='block';return;
+        }
         items.forEach(v=>{
           const el=document.createElement('div');
           el.className='search-item';
@@ -41,8 +48,18 @@ function setupVenueSearch(){
           el.onclick=()=>chooseVenue(v.id,v.name,v.url_slug||'',v.provider||'resy');
           results.appendChild(el);
         });
-        results.style.display=items.length?'block':'none';
-      }catch(e){results.style.display='none'}
+        if(!items.length){
+          const notice=document.createElement('div');
+          notice.className='search-item';
+          notice.textContent='No matching restaurants returned.';
+          results.appendChild(notice);
+        }
+        results.style.display='block';
+      }catch(e){
+        if(input.value.trim()!==q||providerVenueId.value)return;
+        results.textContent='Restaurant search failed. Please use the provider directly.';
+        results.style.display='block';
+      }
     },450);
   });
 
@@ -101,8 +118,15 @@ function setupLiveAvailability(){
       timeBox.textContent=data.checked_at ? 'Checked '+data.checked_at : 'Waiting for first check';
       slotsBox.innerHTML='';
 
+      if(data.errors&&data.errors.length){
+        const notice=document.createElement('span');
+        notice.className='live-empty';
+        notice.textContent=data.errors.join(' · ');
+        slotsBox.appendChild(notice);
+        return;
+      }
       if(!data.slots||!data.slots.length){
-        slotsBox.innerHTML='<span class="live-empty">No qualifying tables at the last watcher check</span>';
+        slotsBox.innerHTML='<span class="live-empty">'+(data.checked_at?'No qualifying tables at the last watcher check':'Waiting for first check')+'</span>';
         return;
       }
 
