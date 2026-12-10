@@ -718,8 +718,8 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
     @app.post("/snipes")
     async def create_watch(
         provider: str = Form("resy"),
-        provider_venue_id: str = Form(...),
-        restaurant_name: str = Form(...),
+        provider_venue_id: str = Form(""),
+        restaurant_name: str = Form(""),
         venue_slug: str = Form(""),
         date_start: str = Form(...),
         date_end: str = Form(...),
@@ -729,6 +729,9 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
     ):
         provider = (provider or "resy").strip().lower()
         provider_venue_id = provider_venue_id.strip()
+        restaurant_name = restaurant_name.strip()
+        if not provider_venue_id or not restaurant_name:
+            return _redirect("/new", error="Select a restaurant from the search results before creating a watch. No watch was created.")
 
         if provider not in {"resy", "opentable"}:
             raise HTTPException(400, "Unsupported reservation provider")
@@ -740,8 +743,6 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
                     "Use Resy manually for now."
                 ),
             )
-        if not provider_venue_id:
-            raise HTTPException(400, "Restaurant ID is missing")
         if provider == "resy" and not db.get_credentials():
             return _redirect(
                 "/settings",
