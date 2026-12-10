@@ -8,6 +8,16 @@ function setupVenueSearch(){
   const venueName=document.getElementById('restaurant-name');
   const venueSlug=document.getElementById('venue-slug');
   let timer;
+  const form=input.closest('form');
+  if(form){
+    form.addEventListener('submit',event=>{
+      if(!providerVenueId.value.trim()||!venueName.value.trim()){
+        event.preventDefault();
+        input.setCustomValidity('Select a restaurant from the search results before creating a watch.');
+        input.reportValidity();
+      }
+    });
+  }
 
   function chooseVenue(id,name,slug='',provider='resy'){
     providerVenueId.value=id;
@@ -15,6 +25,7 @@ function setupVenueSearch(){
     venueName.value=name;
     if(venueSlug)venueSlug.value=slug||'';
     input.value=name;
+    input.setCustomValidity('');
     picked.textContent='✓ '+name;
     picked.style.display='block';
     results.style.display='none';
@@ -22,6 +33,7 @@ function setupVenueSearch(){
 
   input.addEventListener('input',()=>{
     clearTimeout(timer);
+    input.setCustomValidity('');
     const q=input.value.trim();
     providerVenueId.value='';venueProvider.value='resy';venueName.value='';if(venueSlug)venueSlug.value='';
     picked.style.display='none';
