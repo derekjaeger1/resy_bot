@@ -584,7 +584,13 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
                     )
                 )
                 return await asyncio.to_thread(client.search_restaurants, q)
-            except (OpenTableChallenge, OpenTableWebError, Exception):
+            except OpenTableChallenge as exc:
+                if not RESY_AUTOMATION_ENABLED:
+                    raise HTTPException(503, detail=str(exc))
+                return []
+            except Exception:
+                if not RESY_AUTOMATION_ENABLED:
+                    raise HTTPException(503, detail="OpenTable search could not complete. No availability conclusion can be made.")
                 return []
 
         resy_results, opentable_results = await asyncio.gather(
@@ -672,6 +678,7 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
             "status": "watching",
             "checked_at": checked_at.strftime("%-I:%M:%S %p") if checked_at else None,
             "slots": cleaned,
+            "errors": list(dict.fromkeys(snapshot.get("errors", []))),
             "cached": True,
         }
 
