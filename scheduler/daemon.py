@@ -1,479 +1,450 @@
-"""Background scheduler daemon for running snipe jobs."""
+"""Background scheduler: the continuous watcher and verified drop snipes."""
+
+from __future__ import annotations
 
 import logging
 import signal
 import sys
-from contextlib import ExitStack
+import threading
 from datetime import datetime, timedelta
-from typing import Optional, Callable
+from typing import Callable, Optional
 
+from apscheduler.events import EVENT_JOB_ERROR
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 
-from resy.models import ResyCredentials, TimePreference
-from resy.client import ResyClient, ResyProtectionTriggered
-from providers.opentable_web import (
-    OpenTableChallenge,
-    OpenTableUserActionRequired,
-    OpenTableWebClient,
-    OpenTableWebConfig,
-    OpenTableWebError,
-)
-from storage.database import Database
-from storage.models import ScheduledReservation, ReservationStatus, MonitorStatus
-from .sniper import ReservationSniper, SnipeResult
+import notifications
+from app_time import now_local_naive
 from config import (
-    SNIPE_EARLY_WAKE_SECONDS,
-    MONITOR_POLL_TICK_SECONDS,
-    MONITOR_NEAR_INTERVAL_SECONDS,
-    MONITOR_WEEK_INTERVAL_SECONDS,
+    APP_TIMEZONE,
+    MAX_BOOKING_ATTEMPTS_PER_CHECK,
     MONITOR_FAR_INTERVAL_SECONDS,
-    OPENTABLE_WEB_ENABLED,
-    OPENTABLE_WEB_HEADLESS,
-    OPENTABLE_WEB_PROFILE_DIR,
-    RESY_AUTOMATION_ENABLED,
-    RESY_MAX_ACTIVE_WATCHES,
+    MONITOR_NEAR_INTERVAL_SECONDS,
+    MONITOR_POLL_TICK_SECONDS,
+    MONITOR_WEEK_INTERVAL_SECONDS,
+    SNIPE_EARLY_WAKE_SECONDS,
 )
+from providers.base import (
+    BookingUnverified,
+    Diner,
+    ExistingReservation,
+    ProviderActionRequired,
+    ProviderError,
+    ProviderUnavailable,
+    ReservationProvider,
+    SlotUnavailable,
+)
+from providers.registry import ProviderRegistry
+from release_rules import resolve_release_rule
+from storage.database import Database
+from storage.models import (
+    MonitorStatus,
+    ReleasePattern,
+    ReservationStatus,
+    ScheduledReservation,
+)
+
+from .sniper import ReservationSniper, SnipeResult
 
 logger = logging.getLogger(__name__)
 
+MANUAL_RULE_SOURCE = "manual"
+
+
+def _clock(value: datetime) -> str:
+    return value.strftime("%I:%M %p").lstrip("0")
+
 
 class SchedulerDaemon:
-    """Background daemon that runs scheduled reservation snipes."""
+    """Runs the watcher loop and the scheduled drop snipes."""
 
     def __init__(
         self,
         db: Database,
+        providers: Optional[ProviderRegistry] = None,
         on_snipe_complete: Optional[Callable[[ScheduledReservation, SnipeResult], None]] = None,
     ):
         self.db = db
+        self.providers = providers or ProviderRegistry(db)
         self.on_snipe_complete = on_snipe_complete
-        self.scheduler = BackgroundScheduler()
+        self.scheduler = BackgroundScheduler(timezone=APP_TIMEZONE)
         self._running = False
-        self._credentials: Optional[ResyCredentials] = None
-        # monitor_id -> {checked_at, slots, error}. This is the UI's read-only
-        # view of what the watcher already saw; reading it never calls Resy.
+        # monitor_id -> {checked_at, slots, error, action_url}. The dashboard
+        # reads this; reading it never contacts a provider.
         self._availability_cache: dict[int, dict] = {}
+        # One lock per watch so the watcher, an immediate check and a drop
+        # snipe can never book the same watch twice.
+        self._group_locks: dict[str, threading.Lock] = {}
+        self._group_locks_guard = threading.Lock()
 
-        # Set up event listeners
-        self.scheduler.add_listener(
-            self._on_job_executed,
-            EVENT_JOB_EXECUTED | EVENT_JOB_ERROR,
-        )
+        self.scheduler.add_listener(self._on_job_error, EVENT_JOB_ERROR)
 
-    def _get_credentials(self) -> Optional[ResyCredentials]:
-        """Get credentials from database only when Resy automation is enabled."""
-        if not RESY_AUTOMATION_ENABLED:
-            return None
-        if self._credentials:
-            return self._credentials
+    # ------------------------------------------------------------ lifecycle
 
-        creds = self.db.get_credentials()
-        if creds:
-            self._credentials = ResyCredentials(
-                api_key=creds.api_key,
-                auth_token=creds.auth_token,
-                payment_method_id=creds.payment_method_id,
-            )
-        return self._credentials
-
-    def refresh_credentials(self) -> None:
-        """Force refresh of credentials from database."""
-        self._credentials = None
-        self._get_credentials()
-
-    def _on_job_executed(self, event) -> None:
-        """Handle job execution events."""
-        if event.exception:
-            logger.error(f"Job {event.job_id} failed: {event.exception}")
-        else:
-            logger.info(f"Job {event.job_id} completed successfully")
-
-    def _execute_snipe(self, reservation_id: int) -> None:
-        """Execute a snipe job."""
-        if not RESY_AUTOMATION_ENABLED:
-            logger.warning("Resy automation is paused; scheduled snipe skipped.")
-            return
-        credentials = self._get_credentials()
-        if not credentials:
-            logger.error("No credentials configured, cannot snipe")
-            return
-
-        # Reload reservation from database (session may have expired)
-        with self.db.get_session() as session:
-            reservation = (
-                session.query(ScheduledReservation)
-                .filter_by(id=reservation_id)
-                .first()
-            )
-
-            if not reservation:
-                logger.error(f"Reservation {reservation_id} not found")
-                return
-
-            if reservation.status != ReservationStatus.PENDING:
-                logger.info(
-                    f"Reservation {reservation_id} is not pending "
-                    f"(status: {reservation.status}), skipping"
-                )
-                return
-
-        sniper = ReservationSniper(self.db, credentials)
-        result = sniper.snipe(reservation)
-
-        logger.info(f"Snipe result: {result}")
-
-        if self.on_snipe_complete:
-            self.on_snipe_complete(reservation, result)
-
-    def schedule_job(self, reservation: ScheduledReservation) -> str:
-        """
-        Schedule a snipe job for a reservation.
-
-        The job wakes up SNIPE_EARLY_WAKE_SECONDS before the release time
-        to warm up connections, then waits for exact release time to poll.
-
-        Returns:
-            Job ID
-        """
-        job_id = f"snipe_{reservation.id}"
-
-        if not RESY_AUTOMATION_ENABLED:
-            logger.warning(
-                f"Resy automation is paused; not scheduling {job_id}."
-            )
-            return job_id
-
-        # Remove existing job if any
-        if self.scheduler.get_job(job_id):
-            self.scheduler.remove_job(job_id)
-
-        # Wake up early to warm up connections
-        wake_time = reservation.snipe_at - timedelta(seconds=SNIPE_EARLY_WAKE_SECONDS)
-
-        # Don't schedule in the past
-        if wake_time < datetime.now():
-            wake_time = datetime.now() + timedelta(seconds=1)
-
-        # Schedule new job
-        self.scheduler.add_job(
-            self._execute_snipe,
-            trigger=DateTrigger(run_date=wake_time),
-            args=[reservation.id],
-            id=job_id,
-            name=f"Snipe for reservation {reservation.id}",
-            replace_existing=True,
-        )
-
-        logger.info(
-            f"Scheduled job {job_id}: wake at {wake_time}, "
-            f"release at {reservation.snipe_at}"
-        )
-        return job_id
-
-    def load_pending_jobs(self) -> int:
-        """
-        Load all pending reservations and schedule them.
-
-        Returns:
-            Number of jobs scheduled
-        """
-        if not RESY_AUTOMATION_ENABLED:
-            logger.warning("Resy automation is paused; no pending Resy jobs loaded.")
-            return 0
-
-        reservations = self.db.get_pending_reservations()
-        count = 0
-
-        for reservation in reservations:
-            # Always recalculate from the restaurant's CURRENT release rule.
-            # This prevents stale timestamps from surviving rule corrections,
-            # migrations, or long periods while the app was offline.
-            restaurant = self.db.get_restaurant(reservation.restaurant_id)
-            if restaurant:
-                expected_fire = self.db.calculate_snipe_time(
-                    restaurant,
-                    reservation.target_date,
-                )
-                if expected_fire != reservation.snipe_at:
-                    updated = self.db.update_reservation(
-                        reservation.id,
-                        snipe_at=expected_fire,
-                    )
-                    if updated:
-                        reservation = updated
-                        logger.info(
-                            f"Recalculated reservation {reservation.id} fire time "
-                            f"to {expected_fire}"
-                        )
-
-            # Only schedule if snipe time is in the future.
-            if reservation.snipe_at > datetime.now():
-                self.schedule_job(reservation)
-                count += 1
-            else:
-                self.db.update_reservation_status(
-                    reservation.id,
-                    ReservationStatus.FAILED,
-                    result_message="Official drop time has already passed; use an active watch instead",
-                )
-
-        logger.info(f"Loaded {count} pending jobs")
-        return count
+    def _on_job_error(self, event) -> None:
+        logger.error("Job %s failed: %s", event.job_id, event.exception)
 
     def start(self) -> None:
-        """Start the scheduler daemon."""
         if self._running:
-            logger.warning("Daemon is already running")
             return
-
-        # Verify credentials
-        credentials = self._get_credentials()
-        if not credentials:
-            logger.warning("No credentials configured. Set up credentials first.")
-
-        # Load pending jobs
+        self.reconcile_drop_jobs()
         self.load_pending_jobs()
-
-        # Start scheduler
         self.scheduler.start()
         self._running = True
-
-        # Start monitor polling
         self.start_monitor_polling()
-
+        # Slow, network-bound housekeeping runs after startup so the web
+        # server (and its health check) is never held up by it.
+        self.scheduler.add_job(
+            self.refresh_release_rules,
+            trigger=DateTrigger(run_date=now_local_naive() + timedelta(seconds=20)),
+            id="release_rules_refresh",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._housekeeping,
+            trigger=IntervalTrigger(hours=12),
+            id="housekeeping",
+            replace_existing=True,
+        )
         logger.info("Scheduler daemon started")
 
     def stop(self) -> None:
-        """Stop the scheduler daemon."""
         if not self._running:
             return
-
-        self.scheduler.shutdown(wait=True)
+        self.scheduler.shutdown(wait=False)
         self._running = False
+        self.providers.close()
         logger.info("Scheduler daemon stopped")
 
     def is_running(self) -> bool:
-        """Check if the daemon is running."""
         return self._running
 
     def get_scheduled_jobs(self) -> list:
-        """Get list of currently scheduled jobs."""
         return self.scheduler.get_jobs()
 
-    def cancel_job(self, reservation_id: int) -> bool:
-        """Cancel a scheduled job."""
-        job_id = f"snipe_{reservation_id}"
-        job = self.scheduler.get_job(job_id)
-        if job:
-            self.scheduler.remove_job(job_id)
-            logger.info(f"Cancelled job {job_id}")
-            return True
-        return False
+    def _housekeeping(self) -> None:
+        removed = self.db.clear_old_snipe_logs(days=14)
+        if removed:
+            logger.info("Removed %d old snipe log rows", removed)
 
-    # ==================== Cancellation Monitor ====================
+    # ------------------------------------------------------------ helpers
 
-    def _poll_monitors(self) -> None:
-        """Poll active monitors and route each one to its reservation provider."""
-        # Expire old monitors first.
-        expired = self.db.expire_old_monitors()
-        if expired:
-            logger.info(f"Expired {expired} monitors with past target dates")
+    def _lock_for(self, monitor) -> threading.Lock:
+        key = getattr(monitor, "watch_group_id", None) or f"monitor-{monitor.id}"
+        with self._group_locks_guard:
+            lock = self._group_locks.get(key)
+            if lock is None:
+                lock = self._group_locks[key] = threading.Lock()
+            return lock
 
-        monitors = self.db.get_active_monitors()
-        if not monitors:
-            return
+    def _provider_for(self, restaurant) -> Optional[ReservationProvider]:
+        return self.providers.get(getattr(restaurant, "provider", None) or "resy")
 
-        logger.info(f"Polling {len(monitors)} active monitors for cancellations")
-
-        now = datetime.now()
-        today = now.date()
-        credentials = self._get_credentials() if RESY_AUTOMATION_ENABLED else None
-
-        # A single Resy client is reused for every Resy monitor in this tick.
-        # OpenTable uses its own provider transport only for OpenTable rows.
-        with ExitStack() as stack:
-            resy_client = (
-                stack.enter_context(ResyClient(credentials))
-                if RESY_AUTOMATION_ENABLED and credentials
-                else None
-            )
-
-            resy_checked_this_tick = 0
-
-            for monitor in monitors:
-                active_ids = {m.id for m in self.db.get_active_monitors()}
-                if monitor.id not in active_ids:
-                    continue
-
-                days_away = (monitor.target_date - today).days
-                if days_away <= 1:
-                    min_interval = MONITOR_NEAR_INTERVAL_SECONDS
-                elif days_away <= 7:
-                    min_interval = MONITOR_WEEK_INTERVAL_SECONDS
-                else:
-                    min_interval = MONITOR_FAR_INTERVAL_SECONDS
-
-                if monitor.last_checked:
-                    elapsed = (now - monitor.last_checked).total_seconds()
-                    if elapsed < min_interval:
-                        continue
-
-                restaurant = self.db.get_restaurant(monitor.restaurant_id)
-                if not restaurant:
-                    logger.warning(f"Monitor {monitor.id} has invalid restaurant_id")
-                    continue
-
-                provider = (getattr(restaurant, "provider", None) or "resy").lower()
-
-                if (
-                    provider == "resy"
-                    and resy_checked_this_tick >= RESY_MAX_ACTIVE_WATCHES
-                ):
-                    self._cache_monitor_availability(
-                        monitor,
-                        [],
-                        error=(
-                            "Resy watch deferred by account-protection limit "
-                            f"({RESY_MAX_ACTIVE_WATCHES} per polling cycle)."
-                        ),
-                    )
-                    continue
-
-                try:
-                    if provider == "opentable":
-                        self._check_opentable_monitor(monitor, restaurant)
-                    elif provider == "resy":
-                        if not RESY_AUTOMATION_ENABLED:
-                            self._cache_monitor_availability(
-                                monitor,
-                                [],
-                                error="Resy automation paused for account protection.",
-                            )
-                            continue
-                        if not resy_client:
-                            self._cache_monitor_availability(
-                                monitor, [], error="Resy account is not connected."
-                            )
-                            continue
-                        resy_checked_this_tick += 1
-                        self._check_monitor(resy_client, monitor)
-                    else:
-                        self._cache_monitor_availability(
-                            monitor, [], error=f"Unsupported provider: {provider}"
-                        )
-                except ResyProtectionTriggered as e:
-                    self._cache_monitor_availability(
-                        monitor,
-                        [],
-                        error=f"Resy account protection paused requests: {e}",
-                    )
-                    logger.warning(
-                        f"Resy protection circuit breaker triggered on monitor "
-                        f"{monitor.id}: {e}"
-                    )
-                    break
-                except Exception as e:
-                    logger.error(
-                        f"Error checking {provider} monitor {monitor.id}: {e}"
-                    )
+    def _diner(self) -> Optional[Diner]:
+        profile = self.db.get_diner_profile()
+        if not profile:
+            return None
+        return Diner(
+            first_name=profile.first_name,
+            last_name=profile.last_name,
+            email=profile.email,
+            phone=profile.phone,
+        )
 
     @staticmethod
-    def _slot_minutes(slot) -> int | None:
-        """Parse Resy or normalized provider slot time into minutes after midnight."""
-        if getattr(slot, "date_time", None) is not None:
-            dt = slot.date_time
-            return dt.hour * 60 + dt.minute
-
-        raw = str(getattr(slot, "time_slot", "") or "").strip()
+    def _window(monitor) -> tuple[int, int]:
+        """The watch's acceptable time range in minutes after midnight."""
         try:
-            if " " in raw and "-" in raw.split(" ")[0]:
-                raw = raw.split(" ", 1)[1]
-            upper = raw.upper()
-            if upper.endswith(" AM") or upper.endswith(" PM"):
-                parsed = datetime.strptime(raw, "%I:%M %p")
-                return parsed.hour * 60 + parsed.minute
-            parts = raw.split(":")
-            return int(parts[0]) * 60 + int(parts[1])
-        except Exception:
-            return None
+            if monitor.time_start and monitor.time_end:
+                start = datetime.strptime(monitor.time_start, "%H:%M")
+                end = datetime.strptime(monitor.time_end, "%H:%M")
+                return start.hour * 60 + start.minute, end.hour * 60 + end.minute
+        except ValueError:
+            pass
+        center = datetime.strptime(monitor.preferred_time or "19:00", "%H:%M")
+        minutes = center.hour * 60 + center.minute
+        window = int(monitor.time_window or 0)
+        return minutes - window, minutes + window
+
+    def _matching_slots(self, monitor, slots: list) -> list:
+        """Slots on the watch's date, inside its window, best choice first."""
+        start, end = self._window(monitor)
+        center = (start + end) // 2
+        now = now_local_naive()
+        wanted_type = (monitor.table_type or "").lower()
+        matches = []
+        for slot in slots:
+            when = slot.date_time
+            if when.date() != monitor.target_date or when <= now:
+                continue
+            minutes = when.hour * 60 + when.minute
+            if not (start <= minutes <= end):
+                continue
+            if wanted_type and slot.table_type and wanted_type not in slot.table_type.lower():
+                continue
+            matches.append(slot)
+        # Closest to the middle of the window first; earlier wins a tie.
+        matches.sort(
+            key=lambda s: (abs(s.date_time.hour * 60 + s.date_time.minute - center), s.date_time)
+        )
+        return matches
 
     def _cache_monitor_availability(
         self,
         monitor,
         matching_slots: list,
-        error: str | None = None,
+        error: Optional[str] = None,
+        action_url: Optional[str] = None,
     ) -> None:
-        """Cache the result of the actual watcher poll for the dashboard."""
-        cached_slots = []
-        for slot in matching_slots:
-            raw_time = getattr(slot, "time_slot", None)
-            if raw_time is None and getattr(slot, "date_time", None) is not None:
-                raw_time = slot.date_time.strftime("%H:%M")
-            cached_slots.append({
-                "date": monitor.target_date.isoformat(),
-                "time": str(raw_time or ""),
-                "type": (
-                    getattr(slot, "type", None)
-                    or getattr(slot, "table_type", None)
-                    or getattr(slot, "dining_area_name", None)
-                ),
-            })
-
         self._availability_cache[monitor.id] = {
-            "checked_at": datetime.now(),
+            "checked_at": now_local_naive(),
             "error": error,
-            "slots": cached_slots,
+            "action_url": action_url,
+            "slots": [
+                {
+                    "date": monitor.target_date.isoformat(),
+                    "time": slot.date_time.strftime("%H:%M"),
+                    "type": slot.table_type or slot.dining_area_name,
+                }
+                for slot in sorted(matching_slots, key=lambda s: s.date_time)
+            ],
         }
 
-    def _finalize_monitor_success(
-        self,
-        monitor,
-        restaurant,
-        *,
-        booked_time: str,
-        booking_token: str = "",
-        provider: str = "resy",
-        provider_confirmation: str | None = None,
-        manage_reservation_url: str | None = None,
-    ) -> None:
-        """Mark the winning monitor successful and cancel sibling attempts."""
-        self.db.update_monitor_success(
-            monitor.id,
-            booked_time=booked_time,
-            resy_token=booking_token,
+    # ------------------------------------------------------------ watcher
+
+    def _poll_monitors(self) -> None:
+        """One watcher tick: check every watch date that is due."""
+        expired = self.db.expire_old_monitors()
+        if expired:
+            logger.info("Expired %d watch dates that have passed", expired)
+
+        monitors = self.db.get_active_monitors()
+        if not monitors:
+            return
+        # Least recently checked first, so a per-tick cap rotates fairly.
+        monitors.sort(key=lambda m: m.last_checked or datetime.min)
+
+        now = now_local_naive()
+        today = now.date()
+        restaurants = {r.id: r for r in self.db.get_restaurants()}
+        checked_per_provider: dict[str, int] = {}
+        stopped: dict[str, str] = {}
+
+        for monitor in monitors:
+            restaurant = restaurants.get(monitor.restaurant_id)
+            if not restaurant:
+                continue
+            provider = self._provider_for(restaurant)
+            if provider is None:
+                self._cache_monitor_availability(
+                    monitor, [], error=f"{restaurant.provider} is not available in this app."
+                )
+                continue
+
+            days_away = (monitor.target_date - today).days
+            if days_away <= 1:
+                interval = MONITOR_NEAR_INTERVAL_SECONDS
+            elif days_away <= 7:
+                interval = MONITOR_WEEK_INTERVAL_SECONDS
+            else:
+                interval = MONITOR_FAR_INTERVAL_SECONDS
+            interval = max(interval, provider.min_check_interval)
+            if monitor.last_checked and (now - monitor.last_checked).total_seconds() < interval:
+                continue
+
+            if provider.name in stopped:
+                self._cache_monitor_availability(monitor, [], error=stopped[provider.name])
+                continue
+
+            status = provider.status()
+            if not status.ready:
+                stopped[provider.name] = f"{provider.label}: {status.detail or status.summary}"
+                self._cache_monitor_availability(monitor, [], error=stopped[provider.name])
+                continue
+
+            cap = provider.max_checks_per_tick
+            if cap is not None and checked_per_provider.get(provider.name, 0) >= cap:
+                continue  # picked up next tick; it is now the least recently checked
+            checked_per_provider[provider.name] = checked_per_provider.get(provider.name, 0) + 1
+
+            try:
+                self._check_monitor(monitor.id, blocking=False)
+            except ProviderUnavailable as exc:
+                stopped[provider.name] = f"{provider.label}: {exc}"
+                logger.warning("%s unavailable; skipping its watches this tick: %s", provider.label, exc)
+            except Exception:
+                logger.exception("Unexpected error checking watch date %s", monitor.id)
+
+    def _check_monitor(self, monitor_id: int, *, blocking: bool = True) -> str:
+        """Check one watch date and book if a qualifying table exists.
+
+        Returns one of: booked, none, action, error, stopped, busy, inactive.
+        Raises ProviderUnavailable when the provider cannot be used at all.
+        """
+        monitor = self.db.get_monitor(monitor_id)
+        if not monitor or monitor.status != MonitorStatus.ACTIVE:
+            return "inactive"
+        lock = self._lock_for(monitor)
+        if not lock.acquire(blocking=blocking, timeout=45 if blocking else -1):
+            return "busy"
+        try:
+            return self._check_monitor_locked(monitor_id)
+        finally:
+            lock.release()
+
+    def _check_monitor_locked(self, monitor_id: int) -> str:
+        # Re-read under the lock: a sibling date may have booked meanwhile.
+        monitor = self.db.get_monitor(monitor_id)
+        if not monitor or monitor.status != MonitorStatus.ACTIVE:
+            return "inactive"
+        restaurant = self.db.get_restaurant(monitor.restaurant_id)
+        if not restaurant:
+            return "error"
+        provider = self._provider_for(restaurant)
+        if provider is None:
+            self._cache_monitor_availability(monitor, [], error="Unsupported reservation provider.")
+            return "error"
+
+        self.db.update_monitor_checked(monitor.id)
+        try:
+            slots = provider.get_availability(
+                restaurant,
+                monitor.target_date,
+                monitor.party_size,
+                pivot_time=monitor.preferred_time or "19:00",
+            )
+        except ProviderUnavailable as exc:
+            self._cache_monitor_availability(monitor, [], error=f"{provider.label}: {exc}")
+            raise
+        except ProviderError as exc:
+            self._cache_monitor_availability(monitor, [], error=str(exc))
+            return "error"
+
+        matching = self._matching_slots(monitor, slots)
+        self._cache_monitor_availability(monitor, matching)
+        if not matching:
+            return "none"
+
+        diner = self._diner()
+        last_error: Optional[str] = None
+        for slot in matching[:MAX_BOOKING_ATTEMPTS_PER_CHECK]:
+            label = _clock(slot.date_time)
+            logger.info(
+                "Match: %s on %s at %s via %s; booking",
+                restaurant.name, monitor.target_date, label, provider.label,
+            )
+            try:
+                result = provider.book(restaurant, slot, diner)
+            except SlotUnavailable as exc:
+                last_error = str(exc)
+                continue
+            except ExistingReservation as exc:
+                # The account already holds a table there that day, so this
+                # date can never book. Stop just this date.
+                self.db.cancel_monitor(monitor.id, note=str(exc))
+                self._cache_monitor_availability(monitor, [], error=str(exc))
+                return "stopped"
+            except ProviderActionRequired as exc:
+                url = exc.action_url or provider.booking_url(
+                    restaurant, monitor.target_date, slot.date_time.strftime("%H:%M"), monitor.party_size
+                )
+                message = f"Table open at {label}, but it needs you: {exc}"
+                self._cache_monitor_availability(monitor, matching, error=message, action_url=url)
+                notifications.send(
+                    self.db,
+                    f"Table open: {restaurant.name}",
+                    f"{monitor.target_date.strftime('%a %b %d')} at {label} for {monitor.party_size}. {exc}",
+                    url=url,
+                    dedupe_key=f"action:{monitor.id}",
+                )
+                return "action"
+            except BookingUnverified as exc:
+                self._stop_group_unverified(monitor, restaurant, provider, slot, exc)
+                return "stopped"
+            except ProviderUnavailable as exc:
+                self._cache_monitor_availability(monitor, matching, error=f"{provider.label}: {exc}")
+                raise
+            except ProviderError as exc:
+                self._cache_monitor_availability(
+                    monitor, matching, error=f"Booking attempt failed: {exc}"
+                )
+                return "error"
+            else:
+                self._finalize_monitor_success(monitor, restaurant, provider, result, slot)
+                return "booked"
+
+        self._cache_monitor_availability(
+            monitor, [], error=f"Tables appeared but were taken first ({last_error or 'gone'})."
         )
+        return "none"
 
-        group_rows = [monitor]
-        if getattr(monitor, "watch_group_id", None):
-            group_rows = [
-                m for m in self.db.get_monitors()
-                if m.watch_group_id == monitor.watch_group_id
-            ]
-            for sibling in group_rows:
-                if (
-                    sibling.id != monitor.id
-                    and sibling.status == MonitorStatus.ACTIVE
-                ):
-                    self.db.cancel_monitor(sibling.id)
+    def _stop_group_unverified(self, monitor, restaurant, provider, slot, exc) -> None:
+        """A booking was submitted without confirmation: stop, never retry."""
+        note = (
+            f"A booking for {_clock(slot.date_time)} on "
+            f"{monitor.target_date.strftime('%b %d')} was submitted but not confirmed. {exc}"
+        )
+        for row in self._group_rows(monitor):
+            if row.status == MonitorStatus.ACTIVE:
+                self.db.cancel_monitor(row.id, note=note)
+        self._cancel_group_snipes(monitor, "Stopped: an earlier booking could not be confirmed")
+        self.db.add_history(
+            restaurant_name=restaurant.name,
+            venue_id=restaurant.venue_id,
+            target_date=monitor.target_date,
+            party_size=monitor.party_size,
+            success=False,
+            booked_time=slot.date_time.strftime("%H:%M"),
+            error_message=note,
+            provider=provider.name,
+            manage_reservation_url=getattr(exc, "action_url", None),
+        )
+        notifications.send(
+            self.db,
+            f"Check your booking: {restaurant.name}",
+            note,
+            url=getattr(exc, "action_url", None),
+        )
+        logger.warning("Unverified booking for watch date %s: %s", monitor.id, exc)
 
-        group_dates = {m.target_date for m in group_rows}
+    def _group_rows(self, monitor) -> list:
+        group_id = getattr(monitor, "watch_group_id", None)
+        if not group_id:
+            return [monitor]
+        return self.db.get_group_monitors(group_id) or [monitor]
+
+    def _cancel_group_snipes(self, monitor, reason: str) -> None:
+        """Cancel pending drop attempts that belong to this watch."""
+        rows = self._group_rows(monitor)
+        dates = {m.target_date for m in rows}
+        group_id = getattr(monitor, "watch_group_id", None)
         for reservation in self.db.get_pending_reservations():
-            if (
-                reservation.restaurant_id == monitor.restaurant_id
+            same_group = group_id and reservation.watch_group_id == group_id
+            legacy_match = (
+                not reservation.watch_group_id
+                and reservation.restaurant_id == monitor.restaurant_id
                 and reservation.party_size == monitor.party_size
-                and reservation.target_date in group_dates
-            ):
+                and reservation.target_date in dates
+            )
+            if same_group or legacy_match:
                 self.db.update_reservation_status(
-                    reservation.id,
-                    ReservationStatus.CANCELLED,
-                    result_message=(
-                        "Cancelled automatically because this watch already booked"
-                    ),
+                    reservation.id, ReservationStatus.CANCELLED, result_message=reason
                 )
                 self.cancel_job(reservation.id)
+
+    def _finalize_monitor_success(self, monitor, restaurant, provider, result, slot=None) -> None:
+        """Mark the winning date booked and close the rest of the watch."""
+        when = result.date_time or (slot.date_time if slot else None)
+        booked_time = when.strftime("%H:%M") if when else ""
+        confirmation = result.confirmation_number or ""
+        self.db.update_monitor_success(
+            monitor.id, booked_time=booked_time, resy_token=confirmation or None
+        )
+        for sibling in self._group_rows(monitor):
+            if sibling.id != monitor.id and sibling.status == MonitorStatus.ACTIVE:
+                self.db.cancel_monitor(sibling.id, note="Another date in this watch was booked.")
+        self._cancel_group_snipes(monitor, "Cancelled automatically because this watch already booked")
 
         self.db.add_history(
             restaurant_name=restaurant.name,
@@ -482,405 +453,353 @@ class SchedulerDaemon:
             party_size=monitor.party_size,
             success=True,
             booked_time=booked_time,
-            resy_token=booking_token or None,
-            provider=provider,
-            provider_confirmation=provider_confirmation,
-            manage_reservation_url=manage_reservation_url,
-        )
-
-    def _check_monitor(self, client: ResyClient, monitor) -> None:
-        """Check a single monitor for availability and book if found."""
-        # Get restaurant info
-        restaurant = self.db.get_restaurant(monitor.restaurant_id)
-        if not restaurant:
-            logger.warning(f"Monitor {monitor.id} has invalid restaurant_id")
-            return
-
-        # Update last checked
-        self.db.update_monitor_checked(monitor.id)
-
-        # Search for slots
-        date_str = monitor.target_date.strftime("%Y-%m-%d")
-        try:
-            slots = client.find_slots(
-                venue_id=restaurant.venue_id,
-                party_size=monitor.party_size,
-                date=date_str,
-            )
-        except Exception as e:
-            self._cache_monitor_availability(monitor, [], error=str(e))
-            logger.debug(f"No availability for {restaurant.name} on {date_str}: {e}")
-            return
-
-        if not slots:
-            self._cache_monitor_availability(monitor, [])
-            logger.debug(f"No slots for {restaurant.name} on {date_str}")
-            return
-
-        # Match against the user's exact stored range when available.
-        # Legacy rows fall back to center ± window behavior.
-        time_pref = TimePreference(
-            time=monitor.preferred_time,
-            table_type=monitor.table_type,
-            window_minutes=monitor.time_window,
-        )
-
-        if monitor.time_start and monitor.time_end:
-            try:
-                start_dt = datetime.strptime(monitor.time_start, "%H:%M")
-                end_dt = datetime.strptime(monitor.time_end, "%H:%M")
-                start_minutes = start_dt.hour * 60 + start_dt.minute
-                end_minutes = end_dt.hour * 60 + end_dt.minute
-            except Exception:
-                start_minutes = None
-                end_minutes = None
-
-            matching_slots = []
-            if start_minutes is not None and end_minutes is not None:
-                for slot in slots:
-                    slot_minutes = self._slot_minutes(slot)
-                    if slot_minutes is None:
-                        continue
-                    if (
-                        start_minutes <= slot_minutes <= end_minutes
-                        and time_pref.matches_table_type(slot)
-                    ):
-                        matching_slots.append(slot)
-            else:
-                matching_slots = [s for s in slots if time_pref.matches(s)]
-        else:
-            matching_slots = [s for s in slots if time_pref.matches(s)]
-
-        # Cache exactly what qualifies for this watch. The dashboard reads
-        # this cache; it never performs its own Resy availability search.
-        self._cache_monitor_availability(monitor, matching_slots)
-
-        if not matching_slots:
-            logger.debug(
-                f"Found {len(slots)} slots for {restaurant.name} but none match watch "
-                f"(range={monitor.time_start or monitor.preferred_time}-"
-                f"{monitor.time_end or monitor.preferred_time})"
-            )
-            return
-
-        # First qualifying table wins. Prefer the earliest slot in the allowed range.
-        matching_slots.sort(key=lambda s: self._slot_minutes(s) or 9999)
-        best_slot = matching_slots[0]
-
-        logger.info(
-            f"MATCH FOUND! {restaurant.name} on {date_str} at {best_slot.time_slot} - "
-            f"attempting to book..."
-        )
-
-        # Attempt to book
-        try:
-            details = client.get_slot_details(best_slot)
-            result = client.book_reservation(details)
-            resy_token = result.get("resy_token", "")
-
-            self._finalize_monitor_success(
-                monitor,
-                restaurant,
-                booked_time=str(best_slot.time_slot),
-                booking_token=resy_token,
-                provider="resy",
-            )
-
-            logger.info(
-                f"SUCCESS! Booked {restaurant.name} on {date_str} at "
-                f"{best_slot.time_slot} via cancellation monitor!"
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to book cancellation slot: {e}")
-            # Don't mark as failed - slot might have been taken, keep monitoring
-
-    def _check_opentable_monitor(self, monitor, restaurant) -> None:
-        """Check and auto-book an ordinary OpenTable table via consumer web flow."""
-        if not OPENTABLE_WEB_ENABLED:
-            self._cache_monitor_availability(
-                monitor, [], error="OpenTable internal transport is disabled."
-            )
-            return
-
-        profile = self.db.get_diner_profile()
-        if not profile:
-            self._cache_monitor_availability(
-                monitor,
-                [],
-                error="Add diner details in Settings before OpenTable can auto-book.",
-            )
-            return
-
-        rid = getattr(restaurant, "provider_venue_id", None)
-        if not rid:
-            self._cache_monitor_availability(
-                monitor, [], error="OpenTable restaurant ID is missing."
-            )
-            return
-
-        self.db.update_monitor_checked(monitor.id)
-        date_str = monitor.target_date.strftime("%Y-%m-%d")
-
-        client = OpenTableWebClient(
-            OpenTableWebConfig(
-                profile_dir=OPENTABLE_WEB_PROFILE_DIR,
-                headless=OPENTABLE_WEB_HEADLESS,
-            )
-        )
-
-        try:
-            availability = client.get_availability(
-                rid,
-                day=date_str,
-                party_size=monitor.party_size,
-                pivot_time=monitor.preferred_time,
-            )
-        except (OpenTableChallenge, OpenTableUserActionRequired) as exc:
-            self._cache_monitor_availability(monitor, [], error=str(exc))
-            return
-        except OpenTableWebError as exc:
-            self._cache_monitor_availability(monitor, [], error=str(exc))
-            return
-
-        start_minutes = None
-        end_minutes = None
-        try:
-            if monitor.time_start and monitor.time_end:
-                start_dt = datetime.strptime(monitor.time_start, "%H:%M")
-                end_dt = datetime.strptime(monitor.time_end, "%H:%M")
-                start_minutes = start_dt.hour * 60 + start_dt.minute
-                end_minutes = end_dt.hour * 60 + end_dt.minute
-        except Exception:
-            pass
-
-        matching_slots = []
-        for slot in availability.slots:
-            slot_minutes = self._slot_minutes(slot)
-            if slot_minutes is None:
-                continue
-            if start_minutes is not None and end_minutes is not None:
-                if not (start_minutes <= slot_minutes <= end_minutes):
-                    continue
-            matching_slots.append(slot)
-
-        self._cache_monitor_availability(monitor, matching_slots)
-        if not matching_slots:
-            return
-
-        matching_slots.sort(key=lambda slot: slot.date_time)
-        best_slot = matching_slots[0]
-        time_24h = best_slot.date_time.strftime("%H:%M")
-
-        logger.info(
-            f"MATCH FOUND! {restaurant.name} on {date_str} at {time_24h} "
-            f"via OpenTable - attempting to book..."
-        )
-
-        try:
-            result = client.book_visible_slot(
-                rid,
-                day=date_str,
-                time_24h=time_24h,
-                party_size=monitor.party_size,
-                first_name=profile.first_name,
-                last_name=profile.last_name,
-                email=profile.email,
-                phone=profile.phone,
-            )
-        except OpenTableUserActionRequired as exc:
-            self._cache_monitor_availability(
-                monitor,
-                matching_slots,
-                error=(
-                    f"OpenTable found {time_24h}, but needs user action: {exc}"
-                ),
-            )
-            return
-        except OpenTableChallenge as exc:
-            self._cache_monitor_availability(
-                monitor,
-                matching_slots,
-                error=f"OpenTable verification required: {exc}",
-            )
-            return
-        except Exception as exc:
-            logger.error(f"OpenTable booking failed for monitor {monitor.id}: {exc}")
-            self._cache_monitor_availability(
-                monitor,
-                matching_slots,
-                error=f"OpenTable booking attempt failed: {exc}",
-            )
-            return
-
-        confirmation = result.confirmation_number or ""
-        token = f"opentable:{confirmation}" if confirmation else "opentable:confirmed"
-        self._finalize_monitor_success(
-            monitor,
-            restaurant,
-            booked_time=time_24h,
-            booking_token=token,
-            provider="opentable",
+            resy_token=confirmation if provider.name == "resy" else None,
+            provider=provider.name,
             provider_confirmation=confirmation or None,
             manage_reservation_url=result.manage_reservation_url,
         )
+        label = _clock(when) if when else booked_time
+        notifications.send(
+            self.db,
+            f"Booked: {restaurant.name}",
+            f"{monitor.target_date.strftime('%a %b %d')} at {label} for {monitor.party_size}.",
+            url=result.manage_reservation_url,
+        )
         logger.info(
-            f"SUCCESS! Booked {restaurant.name} on {date_str} at {time_24h} "
-            f"via OpenTable."
+            "BOOKED %s on %s at %s via %s", restaurant.name, monitor.target_date, label, provider.label
         )
 
-    def get_watch_group_availability(self, group_id: str) -> dict:
-        """Return cached results from watcher polls; never makes a Resy request."""
-        monitors = [
-            m for m in self.db.get_active_monitors()
-            if getattr(m, "watch_group_id", None) == group_id
-        ]
-        if not monitors:
-            return {"slots": [], "checked_at": None, "errors": []}
+    # ------------------------------------------------------------ dashboard feeds
 
-        slots = []
-        checked = []
-        errors = []
+    def get_watch_group_availability(self, group_id: str) -> dict:
+        """Cached results from the watcher; never contacts a provider."""
+        monitors = [m for m in self.db.get_group_monitors(group_id) if m.status == MonitorStatus.ACTIVE]
+        slots: dict[tuple, dict] = {}
+        checked, errors, action_url = [], [], None
         for monitor in monitors:
             cached = self._availability_cache.get(monitor.id)
             if not cached:
                 continue
             if cached.get("checked_at"):
                 checked.append(cached["checked_at"])
-            if cached.get("error"):
+            if cached.get("error") and cached["error"] not in errors:
                 errors.append(cached["error"])
-            slots.extend(cached.get("slots") or [])
-
-        # Remove duplicate slot rows while preserving date/time/type.
-        unique = {}
-        for slot in slots:
-            key = (slot.get("date"), slot.get("time"), slot.get("type"))
-            unique[key] = slot
-
-        feed = sorted(
-            unique.values(),
-            key=lambda item: (item.get("date") or "", item.get("time") or ""),
-        )
+            action_url = action_url or cached.get("action_url")
+            for slot in cached.get("slots") or []:
+                slots[(slot.get("date"), slot.get("time"), slot.get("type"))] = slot
         return {
-            "slots": feed,
+            "slots": sorted(slots.values(), key=lambda s: (s.get("date") or "", s.get("time") or "")),
             "checked_at": max(checked) if checked else None,
             "errors": errors,
+            "action_url": action_url,
         }
 
     def check_watch_group_now(self, group_id: str) -> dict:
-        """Synchronously check/book a newly-created watch before returning UI control."""
-        monitors = [
-            m for m in self.db.get_active_monitors()
-            if getattr(m, "watch_group_id", None) == group_id
-        ]
-        monitors.sort(key=lambda m: m.target_date)
+        """Check a watch immediately (used right after it is created)."""
+        monitors = [m for m in self.db.get_group_monitors(group_id) if m.status == MonitorStatus.ACTIVE]
         if not monitors:
             return {"status": "error", "message": "Watch could not be loaded."}
-
         restaurant = self.db.get_restaurant(monitors[0].restaurant_id)
-        if not restaurant:
+        provider = self._provider_for(restaurant) if restaurant else None
+        if provider is None:
             return {"status": "error", "message": "Restaurant could not be loaded."}
-        provider = (getattr(restaurant, "provider", None) or "resy").lower()
 
-        if provider == "opentable":
-            for monitor in monitors:
-                self._check_opentable_monitor(monitor, restaurant)
-                refreshed = next(
-                    (m for m in self.db.get_monitors() if m.id == monitor.id),
-                    None,
-                )
-                if refreshed and refreshed.status == MonitorStatus.SUCCESS:
-                    return {
-                        "status": "booked",
-                        "date": refreshed.target_date.isoformat(),
-                        "time": refreshed.booked_time,
-                        "provider": "opentable",
-                    }
-            return {"status": "watching", "provider": "opentable"}
-
-        if not RESY_AUTOMATION_ENABLED:
+        status = provider.status()
+        if not status.ready:
             return {
                 "status": "error",
-                "message": "Resy automation is paused for account protection.",
+                "provider": provider.name,
+                "message": f"{provider.label}: {status.detail or status.summary}",
             }
 
-        credentials = self._get_credentials()
-        if not credentials:
-            return {"status": "error", "message": "Resy is not connected."}
-
-        with ResyClient(credentials) as client:
-            for monitor in monitors[:RESY_MAX_ACTIVE_WATCHES]:
-                try:
-                    self._check_monitor(client, monitor)
-                except ResyProtectionTriggered as exc:
-                    return {
-                        "status": "error",
-                        "message": f"Resy account protection paused requests: {exc}",
-                    }
-                refreshed = next(
-                    (m for m in self.db.get_monitors() if m.id == monitor.id),
-                    None,
-                )
-                if refreshed and refreshed.status == MonitorStatus.SUCCESS:
-                    return {
-                        "status": "booked",
-                        "date": refreshed.target_date.isoformat(),
-                        "time": refreshed.booked_time,
-                        "provider": "resy",
-                    }
-
-        return {"status": "watching", "provider": "resy"}
+        outcome = "watching"
+        cap = provider.max_checks_per_tick or len(monitors)
+        for monitor in monitors[:cap]:
+            try:
+                result = self._check_monitor(monitor.id)
+            except ProviderUnavailable as exc:
+                return {"status": "error", "provider": provider.name, "message": f"{provider.label}: {exc}"}
+            if result == "booked":
+                booked = self.db.get_monitor(monitor.id)
+                return {
+                    "status": "booked",
+                    "date": booked.target_date.isoformat(),
+                    "time": booked.booked_time,
+                    "provider": provider.name,
+                }
+            if result == "action":
+                outcome = "action"
+            if result == "stopped":
+                break
+        return {"status": outcome, "provider": provider.name}
 
     def poll_monitors_now(self) -> None:
-        """Queue an immediate monitor check without blocking the web request."""
+        """Queue an immediate watcher tick without blocking the caller."""
         if not self._running:
             return
-        job_id = f"monitor_now_{int(datetime.now().timestamp() * 1000)}"
         self.scheduler.add_job(
             self._poll_monitors,
-            trigger=DateTrigger(run_date=datetime.now() + timedelta(seconds=1)),
-            id=job_id,
-            name="Immediate cancellation watch check",
+            trigger=DateTrigger(run_date=now_local_naive() + timedelta(seconds=1)),
+            id=f"monitor_now_{int(now_local_naive().timestamp() * 1000)}",
+            name="Immediate watch check",
             replace_existing=False,
+            misfire_grace_time=60,
         )
 
     def start_monitor_polling(self) -> None:
-        """Start the periodic monitor polling job."""
-        job_id = "monitor_poll"
-
-        # Remove if exists
-        if self.scheduler.get_job(job_id):
-            self.scheduler.remove_job(job_id)
-
-        # Schedule periodic polling
         self.scheduler.add_job(
             self._poll_monitors,
             trigger=IntervalTrigger(seconds=MONITOR_POLL_TICK_SECONDS),
-            id=job_id,
-            name="Cancellation monitor polling",
+            id="monitor_poll",
+            name="Watch polling",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
-        logger.info(
-            f"Started adaptive monitor polling tick every {MONITOR_POLL_TICK_SECONDS}s "
-            f"(near={MONITOR_NEAR_INTERVAL_SECONDS}s, week={MONITOR_WEEK_INTERVAL_SECONDS}s, "
-            f"far={MONITOR_FAR_INTERVAL_SECONDS}s)"
-        )
+        logger.info("Watcher tick every %ss", MONITOR_POLL_TICK_SECONDS)
 
     def stop_monitor_polling(self) -> None:
-        """Stop the monitor polling job."""
-        job_id = "monitor_poll"
-        if self.scheduler.get_job(job_id):
-            self.scheduler.remove_job(job_id)
-            logger.info("Stopped monitor polling")
+        if self.scheduler.get_job("monitor_poll"):
+            self.scheduler.remove_job("monitor_poll")
+
+    # ------------------------------------------------------------ drop snipes
+
+    def _resy(self):
+        return self.providers.get("resy")
+
+    def _resy_ready(self) -> bool:
+        resy = self._resy()
+        return bool(resy and getattr(resy, "enabled", lambda: False)() and self.db.get_credentials())
+
+    def _paired_monitor(self, reservation):
+        """The watch date a drop attempt belongs to."""
+        if reservation.watch_group_id:
+            for monitor in self.db.get_group_monitors(reservation.watch_group_id):
+                if monitor.target_date == reservation.target_date:
+                    return monitor
+            return None
+        for monitor in self.db.get_monitors():
+            if (
+                monitor.restaurant_id == reservation.restaurant_id
+                and monitor.target_date == reservation.target_date
+                and monitor.party_size == reservation.party_size
+            ):
+                return monitor
+        return None
+
+    def _execute_snipe(self, reservation_id: int) -> None:
+        resy = self._resy()
+        credentials = resy.credentials() if self._resy_ready() else None
+        if not credentials:
+            self.db.update_reservation_status(
+                reservation_id,
+                ReservationStatus.FAILED,
+                result_message="Resy was paused or not connected at the drop time.",
+            )
+            return
+
+        with self.db.get_session() as session:
+            reservation = session.query(ScheduledReservation).filter_by(id=reservation_id).first()
+        if not reservation or reservation.status != ReservationStatus.PENDING:
+            return
+
+        monitor = self._paired_monitor(reservation)
+        lock = self._lock_for(monitor) if monitor else threading.Lock()
+        with lock:
+            if monitor:
+                monitor = self.db.get_monitor(monitor.id)
+                if monitor.status != MonitorStatus.ACTIVE:
+                    self.db.update_reservation_status(
+                        reservation_id,
+                        ReservationStatus.CANCELLED,
+                        result_message="Watch already finished before the drop.",
+                    )
+                    return
+            result = ReservationSniper(self.db, credentials).snipe(reservation)
+            logger.info("Snipe result: %s", result)
+            if result.success and monitor:
+                self._on_snipe_success(monitor, reservation, result)
+
+        if self.on_snipe_complete:
+            self.on_snipe_complete(reservation, result)
+
+    def _on_snipe_success(self, monitor, reservation, result: SnipeResult) -> None:
+        raw_time = str(result.booked_time or "")
+        booked_time = raw_time.split(" ")[-1][:5] if raw_time else ""
+        self.db.update_monitor_success(
+            monitor.id, booked_time=booked_time, resy_token=result.resy_token or None
+        )
+        for sibling in self._group_rows(monitor):
+            if sibling.id != monitor.id and sibling.status == MonitorStatus.ACTIVE:
+                self.db.cancel_monitor(sibling.id, note="Another date in this watch was booked.")
+        self._cancel_group_snipes(monitor, "Cancelled automatically because this watch already booked")
+        restaurant = self.db.get_restaurant(monitor.restaurant_id)
+        notifications.send(
+            self.db,
+            f"Booked at the drop: {restaurant.name if restaurant else 'your table'}",
+            f"{monitor.target_date.strftime('%a %b %d')} at {booked_time} for {monitor.party_size}.",
+        )
+
+    def schedule_job(self, reservation: ScheduledReservation) -> str:
+        """Schedule a drop snipe. Wakes a few seconds early to warm up."""
+        job_id = f"snipe_{reservation.id}"
+        wake_time = reservation.snipe_at - timedelta(seconds=SNIPE_EARLY_WAKE_SECONDS)
+        if wake_time < now_local_naive():
+            wake_time = now_local_naive() + timedelta(seconds=1)
+        self.scheduler.add_job(
+            self._execute_snipe,
+            trigger=DateTrigger(run_date=wake_time),
+            args=[reservation.id],
+            id=job_id,
+            name=f"Snipe for reservation {reservation.id}",
+            replace_existing=True,
+            misfire_grace_time=30,
+        )
+        logger.info("Scheduled %s: wake %s, release %s", job_id, wake_time, reservation.snipe_at)
+        return job_id
+
+    def cancel_job(self, reservation_id: int) -> bool:
+        job_id = f"snipe_{reservation_id}"
+        try:
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def load_pending_jobs(self) -> int:
+        """(Re)schedule every pending drop snipe from the current release rules."""
+        count = 0
+        for reservation in self.db.get_pending_reservations():
+            restaurant = self.db.get_restaurant(reservation.restaurant_id)
+            if restaurant:
+                expected = self.db.calculate_snipe_time(restaurant, reservation.target_date)
+                if expected != reservation.snipe_at:
+                    reservation = self.db.update_reservation(reservation.id, snipe_at=expected) or reservation
+            if reservation.snipe_at > now_local_naive():
+                self.schedule_job(reservation)
+                count += 1
+            else:
+                self.db.update_reservation_status(
+                    reservation.id,
+                    ReservationStatus.FAILED,
+                    result_message="The drop time passed while the app was offline; the watch keeps checking.",
+                )
+        logger.info("Loaded %d pending drop snipes", count)
+        return count
+
+    def reconcile_drop_jobs(self) -> None:
+        """Cancel drop snipes whose watch is gone or whose rule is unverified."""
+        for reservation in self.db.get_pending_reservations():
+            restaurant = self.db.get_restaurant(reservation.restaurant_id)
+            monitor = self._paired_monitor(reservation)
+            if (
+                not restaurant
+                or not restaurant.release_verified
+                or not monitor
+                or monitor.status != MonitorStatus.ACTIVE
+            ):
+                self.db.update_reservation_status(
+                    reservation.id,
+                    ReservationStatus.CANCELLED,
+                    result_message="Cancelled: no active watch or no verified release rule.",
+                )
+                self.cancel_job(reservation.id)
+
+    def arm_drop_jobs(self, restaurant_id: Optional[int] = None) -> int:
+        """Create drop snipes for active watch dates with a verified rule.
+
+        Safe to call repeatedly: a date that already has a pending snipe is
+        left alone. Returns how many new snipes were armed.
+        """
+        armed = 0
+        pending = self.db.get_pending_reservations()
+        now = now_local_naive()
+        for monitor in self.db.get_active_monitors():
+            if restaurant_id is not None and monitor.restaurant_id != restaurant_id:
+                continue
+            restaurant = self.db.get_restaurant(monitor.restaurant_id)
+            if (
+                not restaurant
+                or (restaurant.provider or "resy") != "resy"
+                or not restaurant.release_verified
+            ):
+                continue
+            already = any(
+                r.restaurant_id == monitor.restaurant_id
+                and r.target_date == monitor.target_date
+                and (
+                    r.watch_group_id == monitor.watch_group_id
+                    if r.watch_group_id
+                    else r.party_size == monitor.party_size
+                )
+                for r in pending
+            )
+            if already:
+                continue
+            snipe_at = self.db.calculate_snipe_time(restaurant, monitor.target_date)
+            if snipe_at <= now:
+                continue
+            start, end = self._window(monitor)
+            center = (start + end) // 2
+            reservation = self.db.schedule_reservation(
+                restaurant_id=restaurant.id,
+                target_date=monitor.target_date,
+                party_size=monitor.party_size,
+                snipe_at=snipe_at,
+                preferred_times=[{
+                    "time": f"{center // 60:02d}:{center % 60:02d}",
+                    "window_minutes": max(center - start, end - center),
+                    "table_type": monitor.table_type,
+                }],
+                watch_group_id=monitor.watch_group_id,
+            )
+            pending.append(reservation)
+            self.schedule_job(reservation)
+            armed += 1
+        return armed
+
+    def refresh_release_rules(self) -> None:
+        """Re-read published Resy release rules (never overrides manual ones)."""
+        for restaurant in self.db.get_restaurants():
+            if (restaurant.provider or "resy") != "resy":
+                continue
+            if restaurant.release_source == MANUAL_RULE_SOURCE:
+                continue
+            try:
+                rule = resolve_release_rule(
+                    restaurant.name, restaurant.url_slug, getattr(restaurant, "city_slug", None)
+                )
+            except Exception:
+                continue
+            if not rule.verified and restaurant.release_verified:
+                # A failed fetch must not erase a rule we already verified.
+                continue
+            updates = {
+                "release_verified": bool(rule.verified and rule.snipeable),
+                "release_source": rule.source,
+                "release_note": rule.note,
+            }
+            if rule.verified and rule.snipeable and rule.days_in_advance is not None and rule.release_time:
+                updates.update({
+                    "days_in_advance": rule.days_in_advance,
+                    "release_time": rule.release_time,
+                    "release_pattern": ReleasePattern.DAILY,
+                })
+            self.db.update_restaurant(restaurant.id, **updates)
+        self.reconcile_drop_jobs()
+        self.arm_drop_jobs()
 
 
 def run_daemon_standalone(db: Database) -> None:
-    """Run the daemon as a standalone process."""
+    """Run the watcher without the web UI."""
+    import time
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
-
     daemon = SchedulerDaemon(db)
 
     def signal_handler(signum, frame):
@@ -892,17 +811,9 @@ def run_daemon_standalone(db: Database) -> None:
     signal.signal(signal.SIGTERM, signal_handler)
 
     daemon.start()
-
-    print("Resy Bot Daemon running. Press Ctrl+C to stop.")
-    print(f"Scheduled jobs: {len(daemon.get_scheduled_jobs())}")
-
-    # Keep the main thread alive
+    print("Reservation Sniper watcher running. Press Ctrl+C to stop.")
     try:
         while True:
-            import time
             time.sleep(60)
-
-            # Periodically check for new jobs
-            daemon.load_pending_jobs()
     except KeyboardInterrupt:
         daemon.stop()

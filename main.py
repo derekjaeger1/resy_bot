@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resy Bot entry point."""
+"""Reservation Sniper entry point."""
 import argparse
 import logging
 import os
@@ -31,9 +31,12 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
     import uvicorn
     from web.app import create_app
     from scheduler.daemon import SchedulerDaemon
+    from config import APP_PASSWORD
     db = Database()
     daemon = SchedulerDaemon(db)
     app = create_app(db, daemon)
+    if not APP_PASSWORD:
+        print("APP_PASSWORD is not set. Start with e.g. APP_PASSWORD=choose-one python main.py")
     uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=True)
 
 def run_daemon() -> None:
@@ -55,7 +58,7 @@ def test_credentials() -> None:
             print("Resy credentials are invalid or expired.")
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Resy Bot")
+    parser = argparse.ArgumentParser(description="Reservation Sniper")
     parser.add_argument("--daemon", action="store_true")
     parser.add_argument("--test", action="store_true")
     parser.add_argument("-p", "--port", type=int, default=8080)

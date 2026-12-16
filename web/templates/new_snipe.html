@@ -1,96 +1,101 @@
 {% extends "base.html" %}
-{% block title %}Find & Watch{% endblock %}
+{% block title %}Find a table{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Find a table</h1>
-  <p>Search now, then keep watching automatically if nothing is open.</p>
+  <p>We check right now, then keep watching until one opens.</p>
 </div>
 
-{% if not can_create_watch %}
-<div class="notice">Connect Resy or add your diner details for OpenTable. <a href="/settings">Open Settings →</a></div>
+{% if not any_provider_ready %}
+<div class="notice">Nothing can be booked yet. Connect Resy or add your diner details first. <a href="/settings">Open Settings</a></div>
 {% endif %}
 
-<form class="watch-form" method="post" action="/watches" autocomplete="off">
+<form class="watch-form" method="post" action="/watches" autocomplete="off" data-watch-form data-max-dates="{{ max_watch_dates }}">
   <section class="booking-card">
     <div class="field">
-      <label class="label">Restaurant</label>
+      <label class="label" for="venue-search">Restaurant</label>
       <div class="search-wrap">
-        <span class="search-icon">⌕</span>
-        <input class="input restaurant-input" data-venue-search type="search" placeholder="Search restaurants" required>
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input class="input restaurant-input" id="venue-search" data-venue-search
+               data-providers="{{ search_providers|join(',') }}"
+               type="search" inputmode="search" enterkeyhint="search"
+               placeholder="Name, or paste a Resy / OpenTable link"
+               aria-controls="venue-results" aria-autocomplete="list">
+        <button type="button" class="search-clear" data-venue-clear aria-label="Clear restaurant" hidden>×</button>
       </div>
-      <input id="venue-provider" type="hidden" name="provider" value="resy" required>
-      <input id="provider-venue-id" type="hidden" name="provider_venue_id" required>
-      <input id="restaurant-name" type="hidden" name="restaurant_name" required>
+      <input id="venue-provider" type="hidden" name="provider" value="resy">
+      <input id="provider-venue-id" type="hidden" name="provider_venue_id">
+      <input id="restaurant-name" type="hidden" name="restaurant_name">
       <input id="venue-slug" type="hidden" name="venue_slug">
-      <div id="venue-results" class="search-results"></div>
-      <div id="venue-picked" class="picked"></div>
+      <input id="city-slug" type="hidden" name="city_slug">
+      <div id="venue-results" class="search-results" role="listbox"></div>
+      <div id="venue-picked" class="picked" aria-live="polite"></div>
 
       {% if restaurants %}
-      <div class="saved-row">
-        {% for r in restaurants[:8] %}
-          <button
-            type="button"
-            class="saved-pill"
-            data-saved-venue
+      <div class="saved-row" aria-label="Recent restaurants">
+        {% for r in restaurants %}
+          <button type="button" class="saved-pill" data-saved-venue
             data-venue-id="{{ r.provider_venue_id or r.venue_id }}"
             data-venue-name="{{ r.name }}"
             data-venue-provider="{{ r.provider or 'resy' }}"
             data-venue-slug="{{ r.provider_slug or r.url_slug or '' }}"
-          >{{ r.name }}</button>
+            data-venue-city="{{ r.city_slug or '' }}">{{ r.name }}</button>
         {% endfor %}
       </div>
       {% endif %}
     </div>
 
     <div class="range-label">DATES</div>
-    <div class="booking-controls">
+    <div class="booking-controls even">
       <label class="control-box">
         <span>From</span>
-        <input id="date-start" type="date" name="date_start" min="{{ today }}" required>
+        <input id="date-start" type="date" name="date_start" min="{{ today }}" max="{{ max_date }}" required>
       </label>
       <label class="control-box">
-        <span>To</span>
-        <input id="date-end" type="date" name="date_end" min="{{ today }}" required>
+        <span>Through</span>
+        <input id="date-end" type="date" name="date_end" min="{{ today }}" max="{{ max_date }}" required>
       </label>
     </div>
-    <div class="range-hint">One night or up to 14 consecutive dates.</div>
+    <div class="range-hint" id="date-hint">One night, or up to {{ max_watch_dates }} nights in a row. You get one table: the first that fits.</div>
+
+    <div class="range-label">PARTY SIZE</div>
+    <div class="party-pills" role="radiogroup" aria-label="Party size">
+      {% for n in range(1,9) %}
+      <label class="party-pill"><input type="radio" name="party_size" value="{{ n }}" {% if n==2 %}checked{% endif %}><span>{{ n }}</span></label>
+      {% endfor %}
+      <label class="party-pill more">
+        <select aria-label="Larger party" data-party-more>
+          <option value="">9+</option>
+          {% for n in range(9,21) %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
 
     <div class="range-label">TIME WINDOW</div>
-    <div class="booking-controls">
+    <div class="quick-times">
+      <button type="button" class="quick-time" data-range-start="17:00" data-range-end="19:00">5–7 PM</button>
+      <button type="button" class="quick-time selected" data-range-start="18:00" data-range-end="21:00">6–9 PM</button>
+      <button type="button" class="quick-time" data-range-start="19:00" data-range-end="22:00">7–10 PM</button>
+      <button type="button" class="quick-time" data-range-start="20:00" data-range-end="23:00">8–11 PM</button>
+      <button type="button" class="quick-time" data-range-start="11:30" data-range-end="14:30">Lunch</button>
+    </div>
+    <div class="booking-controls even">
       <label class="control-box">
-        <span>From</span>
+        <span>Earliest</span>
         <input id="time-start" type="time" name="time_start" step="900" value="18:00" required>
       </label>
       <label class="control-box">
-        <span>To</span>
+        <span>Latest</span>
         <input id="time-end" type="time" name="time_end" step="900" value="21:00" required>
       </label>
     </div>
-
-    <div class="quick-times">
-      <button type="button" class="quick-time" data-range-start="17:00" data-range-end="19:00">5–7 PM</button>
-      <button type="button" class="quick-time" data-range-start="18:00" data-range-end="21:00">6–9 PM</button>
-      <button type="button" class="quick-time" data-range-start="19:00" data-range-end="22:00">7–10 PM</button>
-      <button type="button" class="quick-time" data-range-start="20:00" data-range-end="23:00">8–11 PM</button>
-    </div>
-
-    <div class="field party-field">
-      <label class="label">Guests</label>
-      <select class="select" name="party_size">
-        {% for n in range(1,13) %}
-        <option value="{{ n }}" {% if n==2 %}selected{% endif %}>{{ n }} guest{{ '' if n==1 else 's' }}</option>
-        {% endfor %}
-      </select>
-    </div>
   </section>
 
-  <div class="auto-book-note">
-    <strong>Searches immediately</strong>
-    <span>If any qualifying table is already open, the app will try to book it immediately. If not, it keeps watching automatically across the reservation network that restaurant uses.</span>
-  </div>
+  <div class="form-error" data-form-error role="alert" hidden></div>
 
-  <button class="cta watch-cta" type="submit" {% if not can_create_watch %}disabled{% endif %}>
-    Find & Watch
+  <button class="cta watch-cta" type="submit" data-submit>
+    <span data-submit-label>Find &amp; Watch</span>
   </button>
+  <p class="fine-print">If a table that fits is open, it is booked immediately. Tables that need a card or deposit are never booked for you; you get a link instead.</p>
 </form>
 {% endblock %}

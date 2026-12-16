@@ -40,6 +40,11 @@ class BookingError(ResyClientError):
     pass
 
 
+class ExistingReservationConflict(BookingError):
+    """Resy refused because the account already holds a table there that day."""
+    pass
+
+
 class ResyProtectionTriggered(ResyClientError):
     """Raised when Resy signals that automation should stop/back off."""
     pass
@@ -173,13 +178,59 @@ def search_venues(query: str, location: str = "new york") -> list[dict]:
                 "neighborhood": hit.get("neighborhood", ""),
                 "cuisine": cuisine,
                 "url_slug": hit.get("url_slug", ""),
+                "city_slug": (hit.get("location") or {}).get("url_slug", "")
+                if isinstance(hit.get("location"), dict) else "",
             })
 
         return venues
 
 
+def lookup_venue_by_slug(url_slug: str, location: str = "new-york-ny") -> Optional[dict]:
+    """Resolve a resy.com venue URL (city slug + venue slug) to a venue record."""
+    headers = {
+        "Authorization": f'ResyAPI api_key="{RESY_API_KEY}"',
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Origin": "https://resy.com",
+        "Referer": "https://resy.com/",
+    }
+    with httpx.Client(base_url=RESY_API_BASE, timeout=REQUEST_TIMEOUT_SECONDS) as client:
+        response = client.get(
+            "/3/venue", params={"url_slug": url_slug, "location": location}, headers=headers
+        )
+        if response.status_code != 200:
+            return None
+        data = response.json()
+    venue_id = data.get("id")
+    if isinstance(venue_id, dict):
+        venue_id = venue_id.get("resy")
+    if not venue_id:
+        return None
+    location_info = data.get("location") or {}
+    return {
+        "id": venue_id,
+        "name": data.get("name") or url_slug.replace("-", " ").title(),
+        "neighborhood": location_info.get("neighborhood") or "",
+        "cuisine": data.get("type") or "",
+        "url_slug": data.get("url_slug") or url_slug,
+        "city_slug": location,
+    }
+
+
 class ResyClient:
-    """Client for interacting with the Resy API."""
+    """Client for interacting with the Resy API.
+
+    Two pacing profiles share one class:
+
+    * the continuous watcher uses the defaults: a global minimum gap between
+      requests, a short availability cache, and a cooldown on server errors;
+    * the drop sniper passes its own ``min_interval`` and disables the cache,
+      because it only runs for a few seconds around a verified release.
+
+    Booking calls (details + book) are never delayed by pacing: once a table
+    is found, waiting only loses it. A 403/429 from Resy stops everything for
+    a cooldown in both profiles.
+    """
 
     # One gate per process/account so multiple watches cannot create bursts.
     _request_lock = threading.Lock()
@@ -187,8 +238,22 @@ class ResyClient:
     _cooldown_until_monotonic = 0.0
     _backoff_level = 0
 
-    def __init__(self, credentials: ResyCredentials):
+    def __init__(
+        self,
+        credentials: ResyCredentials,
+        *,
+        min_interval: Optional[float] = None,
+        find_cache_seconds: Optional[float] = None,
+        cooldown_on_server_error: bool = True,
+    ):
         self.credentials = credentials
+        self.min_interval = (
+            RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS if min_interval is None else min_interval
+        )
+        self.find_cache_seconds = (
+            RESY_FIND_CACHE_SECONDS if find_cache_seconds is None else find_cache_seconds
+        )
+        self.cooldown_on_server_error = cooldown_on_server_error
         self._client: Optional[httpx.Client] = None
         self._find_cache: dict[tuple, tuple[float, list[Slot]]] = {}
 
@@ -217,67 +282,85 @@ class ResyClient:
         }
 
     @classmethod
-    def _before_request(cls) -> None:
-        """Globally pace requests and honor any active cooldown."""
-        with cls._request_lock:
-            now = time_module.monotonic()
-            if now < cls._cooldown_until_monotonic:
-                wait_for = cls._cooldown_until_monotonic - now
-                raise ResyProtectionTriggered(
-                    f"Resy requests paused for {wait_for:.0f}s after a server protection signal."
-                )
-
-            elapsed = now - cls._last_request_monotonic
-            wait_for = RESY_GLOBAL_MIN_REQUEST_INTERVAL_SECONDS - elapsed
-            if wait_for > 0:
-                time_module.sleep(wait_for)
-
-            cls._last_request_monotonic = time_module.monotonic()
+    def cooldown_remaining(cls) -> float:
+        """Seconds left on the rate-limit cooldown (0 when requests may flow)."""
+        return max(0.0, cls._cooldown_until_monotonic - time_module.monotonic())
 
     @classmethod
-    def _record_response(cls, response: httpx.Response) -> None:
-        """Back off aggressively on rate-limit/security/server signals."""
+    def clear_cooldown(cls) -> None:
+        cls._cooldown_until_monotonic = 0.0
+        cls._backoff_level = 0
+
+    def _before_request(self, urgent: bool = False) -> None:
+        """Honor any active cooldown, then pace non-urgent requests."""
+        cls = type(self)
+        remaining = cls.cooldown_remaining()
+        if remaining > 0:
+            raise ResyProtectionTriggered(
+                f"Resy requests are paused for {remaining:.0f}s after a rate-limit signal."
+            )
+        if urgent or self.min_interval <= 0:
+            cls._last_request_monotonic = time_module.monotonic()
+            return
+        with cls._request_lock:
+            wait_for = self.min_interval - (
+                time_module.monotonic() - cls._last_request_monotonic
+            )
+            if wait_for > 0:
+                time_module.sleep(wait_for)
+            cls._last_request_monotonic = time_module.monotonic()
+
+    def _start_cooldown(self, response: httpx.Response, max_level: int) -> float:
+        cls = type(self)
+        cls._backoff_level = min(cls._backoff_level + 1, max_level)
+        cooldown = min(
+            RESY_BACKOFF_BASE_SECONDS * (2 ** (cls._backoff_level - 1)),
+            RESY_MAX_BACKOFF_SECONDS,
+        )
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                cooldown = max(cooldown, float(retry_after))
+            except (TypeError, ValueError):
+                pass
+        cls._cooldown_until_monotonic = time_module.monotonic() + cooldown
+        return cooldown
+
+    def _record_response(self, response: httpx.Response) -> None:
+        """Translate Resy status codes into the right kind of stop."""
+        cls = type(self)
         status = response.status_code
 
-        if status in {401, 403, 429}:
-            cls._backoff_level = min(cls._backoff_level + 1, 8)
-            cooldown = min(
-                RESY_BACKOFF_BASE_SECONDS * (2 ** (cls._backoff_level - 1)),
-                RESY_MAX_BACKOFF_SECONDS,
+        # An expired or revoked login is not a rate limit: waiting will not
+        # fix it, the user has to reconnect.
+        if status in {401, 419}:
+            raise AuthenticationError(
+                "Resy session expired. Reconnect your Resy account in Settings."
             )
-            retry_after = response.headers.get("Retry-After")
-            if retry_after:
-                try:
-                    cooldown = max(cooldown, float(retry_after))
-                except (TypeError, ValueError):
-                    pass
-            cls._cooldown_until_monotonic = (
-                time_module.monotonic() + cooldown
-            )
+
+        if status in {403, 429}:
+            cooldown = self._start_cooldown(response, max_level=8)
             raise ResyProtectionTriggered(
-                f"Resy returned HTTP {status}; automation paused for {cooldown:.0f}s."
+                f"Resy returned HTTP {status}; requests paused for {cooldown:.0f}s."
             )
 
         if 500 <= status <= 599:
-            cls._backoff_level = min(cls._backoff_level + 1, 6)
-            cooldown = min(
-                RESY_BACKOFF_BASE_SECONDS * (2 ** (cls._backoff_level - 1)),
-                RESY_MAX_BACKOFF_SECONDS,
-            )
-            cls._cooldown_until_monotonic = (
-                time_module.monotonic() + cooldown
-            )
-            raise ResyProtectionTriggered(
-                f"Resy returned HTTP {status}; automation backed off for {cooldown:.0f}s."
-            )
+            if self.cooldown_on_server_error:
+                cooldown = self._start_cooldown(response, max_level=3)
+                raise ResyProtectionTriggered(
+                    f"Resy returned HTTP {status}; backing off for {cooldown:.0f}s."
+                )
+            raise ResyClientError(f"Resy returned HTTP {status}")
 
         if 200 <= status < 400:
             cls._backoff_level = 0
-            cls._cooldown_until_monotonic = 0.0
 
-    def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        self._before_request()
-        response = self.client.request(method, path, **kwargs)
+    def _request(self, method: str, path: str, *, urgent: bool = False, **kwargs) -> httpx.Response:
+        self._before_request(urgent=urgent)
+        try:
+            response = self.client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise ResyClientError(f"Could not reach Resy: {type(exc).__name__}") from exc
         self._record_response(response)
         return response
 
@@ -291,7 +374,7 @@ class ResyClient:
 
     def get_user_info(self) -> dict:
         """Get information about the authenticated user."""
-        response = self.client.get("/2/user")
+        response = self._request("GET", "/2/user")
         if response.status_code != 200:
             raise AuthenticationError(f"Failed to get user info: {response.text}")
         return response.json()
@@ -324,7 +407,7 @@ class ResyClient:
         cache_key = (str(venue_id), int(party_size), str(date))
         cached = self._find_cache.get(cache_key)
         now_mono = time_module.monotonic()
-        if cached and (now_mono - cached[0]) <= RESY_FIND_CACHE_SECONDS:
+        if cached and (now_mono - cached[0]) <= self.find_cache_seconds:
             return list(cached[1])
 
         response = self._request("GET", "/4/find", params=params)
@@ -356,7 +439,8 @@ class ResyClient:
                 except Exception:
                     continue
 
-        self._find_cache[cache_key] = (time_module.monotonic(), list(slots))
+        if self.find_cache_seconds > 0:
+            self._find_cache[cache_key] = (time_module.monotonic(), list(slots))
         return slots
 
     def get_slot_details(self, slot: Slot) -> ReservationDetails:
@@ -376,7 +460,7 @@ class ResyClient:
             "party_size": slot.party_size,
         }
 
-        response = self._request("POST", "/3/details", json=data)
+        response = self._request("POST", "/3/details", urgent=True, json=data)
 
         if response.status_code not in (200, 201):
             raise ResyClientError(f"Failed to get slot details: {response.text}")
@@ -422,20 +506,26 @@ class ResyClient:
         headers = self._get_headers().copy()
         headers["Content-Type"] = "application/x-www-form-urlencoded"
 
-        response = self._request("POST", "/3/book", data=data, headers=headers)
+        response = self._request("POST", "/3/book", urgent=True, data=data, headers=headers)
 
         if response.status_code == 412:
             # Already have a reservation at this restaurant on this date
-            existing = response.json()
-            raise BookingError(
+            try:
+                existing = response.json()
+            except Exception:
+                existing = {}
+            raise ExistingReservationConflict(
                 f"Conflict: You already have a reservation at {existing.get('venue', {}).get('name', 'this restaurant')} "
                 f"on {existing.get('specs', {}).get('day', 'this date')} at {existing.get('specs', {}).get('time_slot', 'another time')}"
             )
 
-        if response.status_code != 201:
-            raise BookingError(f"Failed to book reservation: {response.text}")
+        if response.status_code not in (200, 201):
+            raise BookingError(f"Failed to book reservation: {response.text[:300]}")
 
-        return response.json()
+        try:
+            return response.json()
+        except Exception:
+            return {}
 
     def find_best_slot(
         self,

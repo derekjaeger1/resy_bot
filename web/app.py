@@ -1,13 +1,14 @@
-"""Mobile-first FastAPI web app for Resy Bot."""
+"""Mobile-first FastAPI web app for Reservation Sniper."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
 import hmac
-import json
 import logging
 import os
+import re
+import time as time_module
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, time as dt_time, timedelta
@@ -19,6 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+import notifications
 from app_time import now_local_naive
 from config import (
     APP_PASSWORD,
@@ -27,54 +29,26 @@ from config import (
     COOKIE_SECURE,
     DATA_DIR,
     SESSION_COOKIE_NAME,
-    OPENTABLE_WEB_ENABLED,
-    OPENTABLE_WEB_HEADLESS,
-    OPENTABLE_WEB_PROFILE_DIR,
-    RESY_AUTOMATION_ENABLED,
+    SIMULATION_MODE,
 )
-from resy.client import AuthenticationError, ResyClient, login as resy_login, search_venues
-from providers.opentable_web import (
-    OpenTableChallenge,
-    OpenTableWebClient,
-    OpenTableWebConfig,
-    OpenTableWebError,
-)
-from release_rules import resolve_release_rule
-from resy.models import ResyCredentials
-from scheduler.daemon import SchedulerDaemon
+from providers.base import ProviderError, ProviderUnavailable
+from providers.registry import ProviderRegistry
+from release_rules import ReleaseRule, resolve_release_rule
+from resy.client import AuthenticationError, login as resy_login, lookup_venue_by_slug
+from scheduler.daemon import MANUAL_RULE_SOURCE, SchedulerDaemon
 from storage.database import Database
-from storage.models import ReleasePattern, ReservationStatus, MonitorStatus
+from storage.models import MonitorStatus, ReleasePattern, ReservationStatus
 
 WEB_DIR = Path(__file__).parent
 TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 logger = logging.getLogger(__name__)
 
-
-def _browser_runtime_check() -> None:
-    """Test local Chromium and neutral HTTPS; do not contact reservation providers."""
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, timeout=10000)
-            try:
-                page = browser.new_page()
-                page.set_content("<title>Runtime check</title>")
-                if page.title() != "Runtime check":
-                    raise RuntimeError("Local browser rendering failed")
-                # A neutral HTTPS control distinguishes general browser/network
-                # faults from provider-specific failures. No provider is contacted.
-                try:
-                    response = page.goto("https://example.com/", wait_until="domcontentloaded", timeout=6000)
-                    protocol = page.evaluate("performance.getEntriesByType('navigation')[0]?.nextHopProtocol || 'unknown'")
-                    logger.info("Neutral HTTPS control: status=%s protocol=%s", response.status if response else None, protocol)
-                except Exception as exc:
-                    logger.warning("Neutral HTTPS control failed: %s", str(exc).splitlines()[0][:250])
-            finally:
-                browser.close()
-        logger.info("OpenTable local browser runtime check passed (no provider requests)")
-    except Exception as exc:
-        logger.error("OpenTable local browser runtime check failed: %s: %s", type(exc).__name__, str(exc).splitlines()[0][:300])
+MAX_WATCH_DATES = 14
+ACCOUNT_CACHE_SECONDS = 45
+RESY_URL_RE = re.compile(
+    r"resy\.com/cities/(?P<city>[a-z0-9-]+)/(?:venues/)?(?P<slug>[a-z0-9-]+)", re.IGNORECASE
+)
 
 
 def _session_secret() -> bytes:
@@ -105,24 +79,6 @@ def _redirect(path: str, message: str | None = None, error: str | None = None) -
     return RedirectResponse(path, status_code=303)
 
 
-def _fmt_fire(dt: datetime) -> str:
-    return dt.strftime("%a, %b %-d at %-I:%M %p")
-
-
-def _parse_preferences(raw: str | None) -> list[dict]:
-    if not raw:
-        return []
-    try:
-        return json.loads(raw)
-    except Exception:
-        return []
-
-
-def _has_verified_drop_rule(restaurant) -> bool:
-    """True only for an exact, restaurant-specific release rule."""
-    return bool(getattr(restaurant, "release_verified", False))
-
-
 def _minutes(value: str) -> int:
     parsed = datetime.strptime(value, "%H:%M")
     return parsed.hour * 60 + parsed.minute
@@ -133,129 +89,37 @@ def _hhmm(total: int) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
-def _clock_label(value: str) -> str:
-    return datetime.strptime(value, "%H:%M").strftime("%-I:%M %p")
-
-
-def _time_key(value) -> str:
-    """Normalize Resy/history time formats to HH:MM for matching."""
+def _clock_label(value) -> str:
+    """'19:00', '19:00:00' or '2026-12-18 19:00:00' -> '7:00 PM'."""
     raw = str(value or "").strip()
     if not raw:
         return ""
     try:
-        if " " in raw:
-            raw = raw.split(" ")[-1]
-        if "T" in raw:
-            raw = raw.split("T")[-1]
-        return raw[:5]
-    except Exception:
-        return raw[:5]
+        raw = raw.replace("T", " ").split(" ")[-1][:5]
+        return datetime.strptime(raw, "%H:%M").strftime("%I:%M %p").lstrip("0")
+    except ValueError:
+        return str(value)
 
 
-def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None) -> FastAPI:
+def _time_key(value) -> str:
+    raw = str(value or "").strip().replace("T", " ")
+    return raw.split(" ")[-1][:5] if raw else ""
+
+
+def create_app(
+    db: Database | None = None,
+    daemon: SchedulerDaemon | None = None,
+    *,
+    require_login: bool = True,
+) -> FastAPI:
     db = db or Database()
     daemon = daemon or SchedulerDaemon(db)
-
-    def _watch_matches_snipe(monitor, reservation) -> bool:
-        if (
-            monitor.restaurant_id != reservation.restaurant_id
-            or monitor.target_date != reservation.target_date
-            or monitor.party_size != reservation.party_size
-        ):
-            return False
-        prefs = _parse_preferences(reservation.preferred_times)
-        if not prefs:
-            return False
-        pref = prefs[0]
-        return (
-            pref.get("time") == monitor.preferred_time
-            and int(pref.get("window_minutes", 0)) == int(monitor.time_window or 0)
-        )
-
-    def _cancel_group_after_booking(group_id: str | None, keep_monitor_id: int | None = None) -> None:
-        if not group_id:
-            return
-        group_monitors = [m for m in db.get_monitors() if m.watch_group_id == group_id]
-        group_dates = {m.target_date for m in group_monitors}
-        if not group_monitors:
-            return
-        restaurant_id = group_monitors[0].restaurant_id
-        party_size = group_monitors[0].party_size
-
-        for monitor in group_monitors:
-            if monitor.id != keep_monitor_id and monitor.status == MonitorStatus.ACTIVE:
-                db.cancel_monitor(monitor.id)
-
-        for reservation in db.get_pending_reservations():
-            if (
-                reservation.restaurant_id == restaurant_id
-                and reservation.party_size == party_size
-                and reservation.target_date in group_dates
-            ):
-                db.update_reservation_status(
-                    reservation.id,
-                    ReservationStatus.CANCELLED,
-                    result_message="Cancelled automatically after another date/time in this watch booked",
-                )
-                daemon.cancel_job(reservation.id)
-
-    def _on_snipe_complete(reservation, result) -> None:
-        if not result.success:
-            return
-        for monitor in db.get_active_monitors():
-            if _watch_matches_snipe(monitor, reservation):
-                group_id = monitor.watch_group_id
-                db.cancel_monitor(monitor.id)
-                _cancel_group_after_booking(group_id, keep_monitor_id=monitor.id)
-                break
-
-    daemon.on_snipe_complete = _on_snipe_complete
+    providers: ProviderRegistry = daemon.providers
+    account_cache: dict = {"at": 0.0, "items": [], "failed": []}
+    login_failures: dict[str, list[float]] = {}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # Fail closed after a Resy account-security warning: no automated
-        # Resy search, polling, booking, account sync, or rule refreshes.
-        if not RESY_AUTOMATION_ENABLED and db.get_credentials():
-            db.delete_credentials()
-            daemon.refresh_credentials()
-
-        # Refresh restaurant-specific release intelligence only when the
-        # Resy integration is explicitly enabled.
-        for restaurant in db.get_restaurants():
-            if not RESY_AUTOMATION_ENABLED:
-                break
-            if (getattr(restaurant, "provider", None) or "resy").lower() != "resy":
-                continue
-            rule = resolve_release_rule(restaurant.name, getattr(restaurant, "url_slug", None))
-            updates = {
-                "release_verified": bool(rule.verified and rule.snipeable),
-                "release_source": rule.source,
-                "release_note": rule.note,
-            }
-            if rule.verified and rule.snipeable and rule.days_in_advance is not None and rule.release_time:
-                updates.update({
-                    "days_in_advance": rule.days_in_advance,
-                    "release_time": rule.release_time,
-                    "release_pattern": ReleasePattern.DAILY,
-                })
-            db.update_restaurant(restaurant.id, **updates)
-
-        # The Watch record is the source of truth. Remove stale legacy drop
-        # jobs, and remove any drop job whose restaurant no longer has a
-        # verified exact release rule.
-        active_watches = db.get_active_monitors()
-        for reservation in db.get_pending_reservations():
-            restaurant = db.get_restaurant(reservation.restaurant_id)
-            paired = any(_watch_matches_snipe(monitor, reservation) for monitor in active_watches)
-            if not restaurant or not _has_verified_drop_rule(restaurant) or not paired:
-                db.update_reservation_status(
-                    reservation.id,
-                    ReservationStatus.CANCELLED,
-                    result_message="Cancelled stale or unverified drop boost; watch remains source of truth",
-                )
-
-        if OPENTABLE_WEB_ENABLED:
-            await asyncio.to_thread(_browser_runtime_check)
         if not daemon.is_running():
             daemon.start()
         try:
@@ -266,34 +130,56 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
 
     app = FastAPI(title="Reservation Sniper", docs_url=None, redoc_url=None, lifespan=lifespan)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
-
-    def clock(value):
-        try:
-            raw = str(value).split(" ")[-1][:5]
-            return datetime.strptime(raw, "%H:%M").strftime("%-I:%M %p")
-        except Exception:
-            return str(value)
-
-    templates.env.filters["clock"] = clock
+    templates.env.filters["clock"] = _clock_label
+    asset_version = str(int(max(
+        (p.stat().st_mtime for p in STATIC_DIR.glob("*") if p.is_file()), default=0
+    )))
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        path = request.url.path
         public = (
-            request.url.path == "/health"
-            or request.url.path == "/login"
-            or request.url.path == "/manifest.webmanifest"
-            or request.url.path.startswith("/static/")
+            path in {"/health", "/login", "/manifest.webmanifest"}
+            or path.startswith("/static/")
         )
-        if public:
+        if public or not require_login:
             return await call_next(request)
+        wants_json = path.startswith("/api/")
         if not APP_PASSWORD:
+            if wants_json:
+                return JSONResponse({"detail": "App password is not configured."}, status_code=401)
             return RedirectResponse("/login?setup=1", status_code=303)
         if not _valid_session(request.cookies.get(SESSION_COOKIE_NAME)):
+            if wants_json:
+                return JSONResponse({"detail": "Session expired. Reload and unlock the app."}, status_code=401)
             return RedirectResponse("/login", status_code=303)
         return await call_next(request)
+
+    # ------------------------------------------------------------ helpers
+
+    def provider_cards() -> list[dict]:
+        cards = []
+        for provider in providers.all():
+            status = provider.status()
+            enabled = getattr(provider, "enabled", lambda: True)()
+            minutes_left = None
+            if status.paused_until:
+                minutes_left = max(1, int((status.paused_until - time_module.time()) // 60) + 1)
+            cards.append({
+                "name": provider.name,
+                "label": provider.label,
+                "ready": status.ready,
+                "summary": status.summary,
+                "detail": status.detail,
+                "can_search": status.can_search,
+                "enabled": enabled,
+                "minutes_left": minutes_left,
+                "uses_official_api": getattr(provider, "uses_official_api", False),
+            })
+        return cards
 
     def common_context(request: Request, page: str, **kwargs):
         return {
@@ -303,12 +189,50 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
             "daemon_running": daemon.is_running(),
             "message": request.query_params.get("message"),
             "error": request.query_params.get("error"),
+            "asset_version": asset_version,
+            "simulation": SIMULATION_MODE,
             **kwargs,
         }
 
+    def render(request: Request, name: str, page: str, **kwargs) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request, name=name, context=common_context(request, page, **kwargs)
+        )
+
+    def fetch_account_reservations(force: bool = False) -> tuple[list, list[str]]:
+        """Reservations on connected provider accounts (cached briefly)."""
+        if not force and time_module.time() - account_cache["at"] < ACCOUNT_CACHE_SECONDS:
+            return account_cache["items"], account_cache["failed"]
+        items, failed = [], []
+        for provider in providers.all():
+            if not provider.status().ready:
+                continue
+            try:
+                items.extend(provider.list_reservations())
+            except ProviderError as exc:
+                failed.append(provider.label)
+                logger.warning("Could not load %s reservations: %s", provider.label, exc)
+        account_cache.update(at=time_module.time(), items=items, failed=failed)
+        return items, failed
+
+    def invalidate_account_cache() -> None:
+        account_cache["at"] = 0.0
+
+    def stop_group(group_id: str, note: str) -> bool:
+        monitors = db.get_group_monitors(group_id)
+        if not monitors:
+            return False
+        for monitor in monitors:
+            if monitor.status == MonitorStatus.ACTIVE:
+                db.cancel_monitor(monitor.id, note=note)
+        daemon._cancel_group_snipes(monitors[0], "Cancelled with watch")
+        return True
+
+    # ------------------------------------------------------------ basics
+
     @app.get("/health")
     async def health():
-        db.get_restaurants()
+        db.get_setting("health")
         return {
             "status": "ok",
             "scheduler": "running" if daemon.is_running() else "starting",
@@ -323,8 +247,8 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
             "short_name": "Sniper",
             "start_url": "/",
             "display": "standalone",
-            "background_color": "#0b0c10",
-            "theme_color": "#0b0c10",
+            "background_color": "#f7f6f3",
+            "theme_color": "#f7f6f3",
             "icons": [{"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         }, media_type="application/manifest+json")
 
@@ -339,15 +263,26 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
                 "request": request,
                 "setup_required": not bool(APP_PASSWORD),
                 "bad_password": request.query_params.get("bad") == "1",
+                "locked": request.query_params.get("locked") == "1",
+                "asset_version": asset_version,
             },
         )
 
     @app.post("/login")
-    async def app_login(password: str = Form(...)):
+    async def app_login(request: Request, password: str = Form(...)):
         if not APP_PASSWORD:
             return RedirectResponse("/login?setup=1", status_code=303)
-        if not hmac.compare_digest(password, APP_PASSWORD):
+        client_ip = request.client.host if request.client else "unknown"
+        now = time_module.time()
+        recent = [t for t in login_failures.get(client_ip, []) if now - t < 300]
+        if len(recent) >= 8:
+            login_failures[client_ip] = recent
+            return RedirectResponse("/login?locked=1", status_code=303)
+        if not hmac.compare_digest(password.encode(), APP_PASSWORD.encode()):
+            recent.append(now)
+            login_failures[client_ip] = recent
             return RedirectResponse("/login?bad=1", status_code=303)
+        login_failures.pop(client_ip, None)
         response = RedirectResponse("/", status_code=303)
         response.set_cookie(
             SESSION_COOKIE_NAME,
@@ -365,353 +300,269 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
         response.delete_cookie(SESSION_COOKIE_NAME)
         return response
 
+    # ------------------------------------------------------------ dashboard
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
         restaurants = db.get_restaurants()
         restaurant_map = {r.id: r for r in restaurants}
-        reservations = db.get_scheduled_reservations()
-        upcoming = [r for r in reservations if r.status in {ReservationStatus.PENDING, ReservationStatus.IN_PROGRESS}]
-        recent = [r for r in reversed(reservations) if r.status not in {ReservationStatus.PENDING, ReservationStatus.IN_PROGRESS}][:8]
-        pref_map = {r.id: _parse_preferences(r.preferred_times) for r in reservations}
-
-        monitors = db.get_monitors()
-        active_monitors = [m for m in monitors if m.status == MonitorStatus.ACTIVE]
-        recent_monitors = [
-            m for m in monitors
-            if m.status not in {MonitorStatus.ACTIVE, MonitorStatus.SUCCESS}
-        ][:12]
-
-        # The live Resy account is the source of truth for upcoming
-        # reservations. This intentionally includes reservations booked
-        # outside this app.
+        today = now_local_naive().date()
         history = db.get_history(limit=200)
-        successful_history = [h for h in history if h.success]
+        successful = [h for h in history if h.success]
 
-        live_reservations = []
-        live_resy_ok = False
-        creds = db.get_credentials()
-        if RESY_AUTOMATION_ENABLED and creds:
-            try:
-                with ResyClient(ResyCredentials(
-                    api_key=creds.api_key,
-                    auth_token=creds.auth_token,
-                    payment_method_id=creds.payment_method_id,
-                )) as client:
-                    live_reservations = client.get_reservations()
-                    live_resy_ok = True
-            except Exception:
-                live_reservations = []
+        live, failed_providers = await asyncio.to_thread(fetch_account_reservations)
+        live_providers = {p.name for p in providers.all() if p.status().ready} - {
+            p.name for p in providers.all() if p.label in failed_providers
+        }
 
-        def _matching_history(live):
-            live_date = str(live.get("date") or "")
-            live_time = _time_key(live.get("time"))
-            live_venue = str(live.get("venue_id") or "")
-            live_party = int(live.get("party_size") or 0)
-            live_token = live.get("resy_token")
-
-            for h in successful_history:
-                if live_token and h.resy_token == live_token:
-                    return h
-                if (
-                    str(h.venue_id) == live_venue
-                    and h.target_date.isoformat() == live_date
-                    and int(h.party_size or 0) == live_party
-                    and _time_key(h.booked_time) == live_time
-                ):
+        def history_for(item):
+            for h in successful:
+                if (h.provider or "resy") != item.provider:
+                    continue
+                same_ref = item.reference and (
+                    h.resy_token == item.reference or h.provider_confirmation == item.reference
+                )
+                same_slot = (
+                    str(h.venue_id) == item.venue_id
+                    and h.target_date == item.day
+                    and _time_key(h.booked_time) == item.time
+                )
+                if same_ref or same_slot:
                     return h
             return None
 
-        account_reservations = []
-        today = now_local_naive().date()
-        for live in live_reservations:
-            try:
-                parsed_date = datetime.strptime(str(live.get("date")), "%Y-%m-%d").date()
-            except Exception:
+        wallet = []
+        matched_history_ids = set()
+        for item in live:
+            if item.day < today:
                 continue
-
-            # Resy's reservations endpoint can include historical rows.
-            # The dashboard is an upcoming reservation wallet only.
-            if parsed_date < today:
-                continue
-
-            history_match = _matching_history(live)
-            account_reservations.append({
-                "live": live,
-                "history": history_match,
-                "date_obj": parsed_date,
-                "time_label": clock(live.get("time")),
-                "booked_by_sniper": history_match is not None,
-                "can_cancel": bool(live.get("reservation_id") and live.get("resy_token")),
-                "provider": "resy",
-                "manage_url": None,
+            match = history_for(item)
+            if match:
+                matched_history_ids.add(match.id)
+            wallet.append({
+                "provider": item.provider,
+                "provider_label": providers.get(item.provider).label,
+                "venue_name": item.venue_name,
+                "neighborhood": item.neighborhood,
+                "party_size": item.party_size,
+                "table_type": item.table_type,
+                "day": item.day,
+                "time": item.time,
+                "time_label": _clock_label(item.time),
+                "booked_by_sniper": match is not None,
+                "can_cancel": item.can_cancel and bool(item.reference),
+                "reference": item.reference,
+                "cancel_cutoff": item.cancel_cutoff,
+                "manage_url": item.manage_url or (match.manage_reservation_url if match else None),
             })
 
-        # OpenTable consumer-web bookings are tracked locally until official
-        # account/reservation APIs are connected.
-        for h in successful_history:
-            if (getattr(h, "provider", None) or "resy").lower() != "opentable":
+        # Bookings this app made that the provider cannot list for us
+        # (OpenTable guest checkout, or an account that failed to load).
+        for h in successful:
+            if h.id in matched_history_ids or h.cancelled_at or h.target_date < today:
                 continue
-            if h.cancelled_at or h.target_date < today:
-                continue
-            live = {
+            provider_name = h.provider or "resy"
+            if provider_name in live_providers and provider_name != "opentable":
+                continue  # the live account is the source of truth and no longer lists it
+            provider = providers.get(provider_name)
+            wallet.append({
+                "provider": provider_name,
+                "provider_label": provider.label if provider else provider_name.title(),
                 "venue_name": h.restaurant_name,
                 "neighborhood": "",
                 "party_size": h.party_size,
-                "table_type": None,
-                "reservation_id": None,
-                "resy_token": None,
-                "cancellation_cutoff": None,
-                "time": h.booked_time,
-            }
-            account_reservations.append({
-                "live": live,
-                "history": h,
-                "date_obj": h.target_date,
-                "time_label": clock(h.booked_time),
+                "table_type": "",
+                "day": h.target_date,
+                "time": _time_key(h.booked_time),
+                "time_label": _clock_label(h.booked_time),
                 "booked_by_sniper": True,
                 "can_cancel": False,
-                "provider": "opentable",
-                "manage_url": getattr(h, "manage_reservation_url", None),
+                "reference": "",
+                "cancel_cutoff": None,
+                "manage_url": h.manage_reservation_url,
             })
+        wallet.sort(key=lambda r: (r["day"], r["time"], r["venue_name"]))
 
-        account_reservations.sort(
-            key=lambda item: (
-                item["date_obj"],
-                _time_key(item["live"].get("time")),
-                item["live"].get("venue_name") or "",
-            )
-        )
-
-        # Keep bot booking history only for cancelled/past items that are no
-        # longer present in the live upcoming Resy account.
-        live_tokens = {r.get("resy_token") for r in live_reservations if r.get("resy_token")}
-        booking_history = [
-            h for h in successful_history
-            if h.resy_token not in live_tokens
-        ][:20]
-
-        grouped = {}
-        for monitor in active_monitors:
-            key = monitor.watch_group_id or f"legacy-{monitor.id}"
-            grouped.setdefault(key, []).append(monitor)
+        monitors = db.get_monitors()
+        pending_snipes = [
+            r for r in db.get_scheduled_reservations()
+            if r.status in {ReservationStatus.PENDING, ReservationStatus.IN_PROGRESS}
+        ]
+        grouped: dict[str, list] = {}
+        for monitor in monitors:
+            if monitor.status == MonitorStatus.ACTIVE:
+                grouped.setdefault(monitor.watch_group_id or f"legacy-{monitor.id}", []).append(monitor)
 
         watch_groups = []
         paired_snipe_ids = set()
         for group_id, rows in grouped.items():
             rows.sort(key=lambda m: m.target_date)
             first = rows[0]
-            boosts = []
-            for reservation in upcoming:
-                if any(_watch_matches_snipe(m, reservation) for m in rows):
-                    boosts.append(reservation)
-                    paired_snipe_ids.add(reservation.id)
-
-            start_time = first.time_start
-            end_time = first.time_end
-            if not start_time or not end_time:
-                center = _minutes(first.preferred_time)
-                start_time = _hhmm(center - int(first.time_window or 0))
-                end_time = _hhmm(center + int(first.time_window or 0))
-
+            restaurant = restaurant_map.get(first.restaurant_id)
+            dates = {m.target_date for m in rows}
+            boosts = [
+                r for r in pending_snipes
+                if (r.watch_group_id == first.watch_group_id if r.watch_group_id else (
+                    r.restaurant_id == first.restaurant_id
+                    and r.party_size == first.party_size
+                    and r.target_date in dates
+                ))
+            ]
+            paired_snipe_ids.update(r.id for r in boosts)
+            start, end = daemon._window(first)
             checked = [m.last_checked for m in rows if m.last_checked]
+            provider = providers.get(restaurant.provider if restaurant else None)
             watch_groups.append({
                 "id": group_id,
-                "restaurant": restaurant_map.get(first.restaurant_id),
+                "legacy_monitor_id": first.id if not first.watch_group_id else None,
+                "restaurant": restaurant,
+                "provider_label": provider.label if provider else "",
                 "party_size": first.party_size,
                 "date_start": rows[0].target_date,
                 "date_end": rows[-1].target_date,
-                "time_start": start_time,
-                "time_end": end_time,
-                "time_start_label": _clock_label(start_time),
-                "time_end_label": _clock_label(end_time),
+                "time_start_label": _clock_label(_hhmm(start)),
+                "time_end_label": _clock_label(_hhmm(end)),
                 "checks": sum(m.check_count or 0 for m in rows),
                 "last_checked": max(checked) if checked else None,
                 "boosts": sorted(boosts, key=lambda r: r.snipe_at),
                 "date_count": len(rows),
             })
-
         watch_groups.sort(key=lambda g: (g["date_start"], g["restaurant"].name if g["restaurant"] else ""))
-        orphan_snipes = [r for r in upcoming if r.id not in paired_snipe_ids]
 
-        return templates.TemplateResponse(
-            request=request,
-            name="dashboard.html",
-            context=common_context(
-                request,
-                "home",
-                watch_groups=watch_groups,
-                recent_monitors=recent_monitors,
-                account_reservations=account_reservations,
-                booking_history=booking_history,
-                live_resy_ok=live_resy_ok,
-                orphan_snipes=orphan_snipes,
-                recent=recent,
-                restaurant_map=restaurant_map,
-                pref_map=pref_map,
-                has_credentials=bool(creds),
-                has_diner_profile=bool(db.get_diner_profile()),
-                has_booking_profile=bool(
-                    (RESY_AUTOMATION_ENABLED and creds) or db.get_diner_profile()
-                ),
-                resy_automation_enabled=RESY_AUTOMATION_ENABLED,
-                credential_email=creds.email if creds else None,
-                has_volume=bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH")),
-                now=now_local_naive(),
-            ),
+        # Finished watches, one row per watch rather than per date.
+        finished: dict[str, dict] = {}
+        for monitor in monitors:
+            if monitor.status == MonitorStatus.ACTIVE:
+                continue
+            key = monitor.watch_group_id or f"legacy-{monitor.id}"
+            if key in grouped:
+                continue
+            entry = finished.setdefault(key, {
+                "restaurant": restaurant_map.get(monitor.restaurant_id),
+                "party_size": monitor.party_size,
+                "dates": [],
+                "status": "stopped",
+                "note": None,
+                "booked": None,
+                "updated": monitor.updated_at or monitor.created_at,
+            })
+            entry["dates"].append(monitor.target_date)
+            entry["updated"] = max(entry["updated"], monitor.updated_at or monitor.created_at)
+            if monitor.status == MonitorStatus.SUCCESS:
+                entry["status"] = "booked"
+                entry["booked"] = (monitor.target_date, _clock_label(monitor.booked_time))
+            elif monitor.status == MonitorStatus.EXPIRED and entry["status"] != "booked":
+                entry["status"] = "expired"
+            if monitor.status_note and not entry["note"] and "Another date" not in monitor.status_note:
+                entry["note"] = monitor.status_note
+        watch_history = sorted(finished.values(), key=lambda e: e["updated"], reverse=True)[:8]
+        for entry in watch_history:
+            entry["date_start"], entry["date_end"] = min(entry["dates"]), max(entry["dates"])
+
+        cards = provider_cards()
+        return render(
+            request,
+            "dashboard.html",
+            "home",
+            wallet=wallet,
+            failed_providers=failed_providers,
+            watch_groups=watch_groups,
+            watch_history=watch_history,
+            orphan_snipes=[r for r in pending_snipes if r.id not in paired_snipe_ids],
+            restaurant_map=restaurant_map,
+            providers=cards,
+            any_provider_ready=any(c["ready"] for c in cards),
+            has_volume=bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH")),
         )
 
+    # ------------------------------------------------------------ new watch
+
     @app.get("/new", response_class=HTMLResponse)
-    async def new_snipe(request: Request):
-        restaurants = db.get_restaurants()
-        time_slots = []
-        # Resy-like exact-time bricks from 11:00 AM through 11:45 PM.
-        for total_minutes in range(11 * 60, 24 * 60, 15):
-            hour, minute = divmod(total_minutes, 60)
-            value = f"{hour:02d}:{minute:02d}"
-            label = datetime.strptime(value, "%H:%M").strftime("%-I:%M %p")
-            time_slots.append({"value": value, "label": label})
-        return templates.TemplateResponse(
-            request=request,
-            name="new_snipe.html",
-            context=common_context(
-                request,
-                "new",
-                restaurants=restaurants,
-                time_slots=time_slots,
-                today=now_local_naive().date().isoformat(),
-                has_credentials=bool(db.get_credentials()),
-                has_diner_profile=bool(db.get_diner_profile()),
-                resy_automation_enabled=RESY_AUTOMATION_ENABLED,
-                can_create_watch=bool(
-                    db.get_credentials() or db.get_diner_profile()
-                ),
-            ),
+    async def new_watch(request: Request):
+        cards = provider_cards()
+        today = now_local_naive().date()
+        return render(
+            request,
+            "new_snipe.html",
+            "new",
+            restaurants=sorted(db.get_restaurants(), key=lambda r: r.updated_at or r.created_at, reverse=True)[:8],
+            today=today.isoformat(),
+            max_date=(today + timedelta(days=365)).isoformat(),
+            max_watch_dates=MAX_WATCH_DATES,
+            providers=cards,
+            search_providers=[c["name"] for c in cards if c["enabled"]],
+            any_provider_ready=any(c["ready"] for c in cards),
         )
 
     @app.get("/api/venues/search")
-    async def venue_search(q: str = ""):
+    async def venue_search(q: str = "", provider: str = ""):
+        """Search one provider (the page asks each provider in parallel)."""
         q = q.strip()
+        target = providers.get(provider) if provider else None
+        if provider and target is None:
+            raise HTTPException(404, "Unknown provider")
         if len(q) < 2:
-            return []
+            return {"results": [], "notice": None}
+        targets = [target] if target else providers.all()
 
-        async def _resy_results():
-            if not RESY_AUTOMATION_ENABLED:
-                return []
-            try:
-                return await asyncio.to_thread(search_venues, q)
-            except Exception:
-                return []
-
-        async def _opentable_results():
-            if not OPENTABLE_WEB_ENABLED or len(q) < 3:
-                return []
-            try:
-                client = OpenTableWebClient(
-                    OpenTableWebConfig(
-                        profile_dir=OPENTABLE_WEB_PROFILE_DIR,
-                        headless=OPENTABLE_WEB_HEADLESS,
-                        timeout_ms=8000,
-                    )
+        async def one(p) -> tuple[list, str | None]:
+            # A pasted resy.com link resolves straight to that venue.
+            match = RESY_URL_RE.search(q)
+            if match:
+                if p.name != "resy":
+                    return [], None
+                venue = await asyncio.to_thread(
+                    lookup_venue_by_slug, match.group("slug").lower(), match.group("city").lower()
                 )
-                return await asyncio.to_thread(client.search_restaurants, q)
-            except OpenTableChallenge as exc:
-                logger.warning("OpenTable search stopped on provider access signal")
-                if not RESY_AUTOMATION_ENABLED:
-                    raise HTTPException(503, detail=str(exc))
-                return []
+                if not venue:
+                    return [], "Could not find that Resy link."
+                return [{
+                    "provider": "resy", "id": str(venue["id"]), "name": venue["name"],
+                    "neighborhood": venue["neighborhood"], "cuisine": venue["cuisine"],
+                    "url_slug": venue["url_slug"], "city_slug": venue["city_slug"],
+                }], None
+            if "opentable." in q.lower() and p.name != "opentable":
+                return [], None
+            try:
+                found = await asyncio.wait_for(asyncio.to_thread(p.search, q), timeout=45)
+                return [v.as_dict() for v in found], None
+            except ProviderUnavailable as exc:
+                return [], f"{p.label} search is unavailable: {exc}"
+            except asyncio.TimeoutError:
+                return [], f"{p.label} search timed out."
             except Exception as exc:
-                logger.error("OpenTable search failed: %s: %s", type(exc).__name__, str(exc).splitlines()[0][:300] if str(exc) else "no detail")
-                if not RESY_AUTOMATION_ENABLED:
-                    raise HTTPException(503, detail="OpenTable search could not complete. No availability conclusion can be made.")
-                return []
+                logger.warning("%s search failed: %s: %s", p.label, type(exc).__name__, str(exc)[:200])
+                return [], f"{p.label} search failed."
 
-        resy_results, opentable_results = await asyncio.gather(
-            _resy_results(),
-            _opentable_results(),
-        )
-
-        merged = []
-        seen = set()
-
-        for item in (resy_results or [])[:8]:
-            venue_id = item.get("id")
-            if not venue_id:
-                continue
-            key = ("resy", str(venue_id))
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append({
-                "id": str(venue_id),
-                "provider": "resy",
-                "name": item.get("name") or "Unknown",
-                "neighborhood": item.get("neighborhood") or "",
-                "cuisine": item.get("cuisine") or "",
-                "url_slug": item.get("url_slug") or "",
-            })
-
-        for item in (opentable_results or [])[:6]:
-            venue_id = item.get("id")
-            if not venue_id:
-                continue
-            key = ("opentable", str(venue_id))
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append({
-                "id": str(venue_id),
-                "provider": "opentable",
-                "name": item.get("name") or "Unknown",
-                "neighborhood": item.get("neighborhood") or "",
-                "cuisine": item.get("cuisine") or "",
-                "url_slug": item.get("url_slug") or "",
-            })
-
-        # Keep search provider-neutral to the user; ranking is primarily by
-        # how closely the restaurant name matches the typed query.
+        merged, notices = [], []
+        for results, notice in await asyncio.gather(*(one(p) for p in targets)):
+            merged.extend(results)
+            if notice:
+                notices.append(notice)
         q_lower = q.lower()
-        merged.sort(
-            key=lambda item: (
-                0 if item["name"].lower().startswith(q_lower) else 1,
-                0 if q_lower in item["name"].lower() else 1,
-                item["name"].lower(),
-            )
-        )
-        return merged[:10]
+        merged.sort(key=lambda item: (
+            0 if item["name"].lower() == q_lower else 1,
+            0 if item["name"].lower().startswith(q_lower) else 1,
+            item["name"].lower(),
+        ))
+        return {"results": merged[:10], "notice": " ".join(notices) or None}
 
     @app.get("/api/watch-groups/{group_id}/availability")
     async def watch_group_availability(group_id: str):
-        monitors = [m for m in db.get_active_monitors() if m.watch_group_id == group_id]
-        if not monitors:
-            return {"status": "inactive", "slots": []}
-
+        monitors = db.get_group_monitors(group_id)
+        if not any(m.status == MonitorStatus.ACTIVE for m in monitors):
+            booked = next((m for m in monitors if m.status == MonitorStatus.SUCCESS), None)
+            return {"status": "booked" if booked else "inactive", "slots": []}
         snapshot = daemon.get_watch_group_availability(group_id)
-        cleaned = []
-        for slot in snapshot.get("slots", []):
-            raw = str(slot.get("time") or "")
-            time_value = raw
-            try:
-                if " " in raw and "-" in raw.split(" ")[0]:
-                    time_value = raw.split(" ", 1)[1][:5]
-                else:
-                    time_value = raw[:5]
-                label = _clock_label(time_value)
-            except Exception:
-                label = raw
-            cleaned.append({
-                "date": slot.get("date"),
-                "time": time_value,
-                "label": label,
-                "type": slot.get("type"),
-            })
-
         checked_at = snapshot.get("checked_at")
         return {
             "status": "watching",
-            "checked_at": checked_at.strftime("%-I:%M:%S %p") if checked_at else None,
-            "slots": cleaned,
-            "errors": list(dict.fromkeys(snapshot.get("errors", []))),
-            "cached": True,
+            "checked_at": checked_at.strftime("%I:%M:%S %p").lstrip("0") if checked_at else None,
+            "slots": [
+                {**slot, "label": _clock_label(slot.get("time"))} for slot in snapshot["slots"]
+            ],
+            "errors": snapshot["errors"],
+            "action_url": snapshot.get("action_url"),
         }
 
     @app.post("/watches")
@@ -721,189 +572,160 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
         provider_venue_id: str = Form(""),
         restaurant_name: str = Form(""),
         venue_slug: str = Form(""),
-        date_start: str = Form(...),
-        date_end: str = Form(...),
-        party_size: int = Form(...),
-        time_start: str = Form(...),
-        time_end: str = Form(...),
+        city_slug: str = Form(""),
+        date_start: str = Form(""),
+        date_end: str = Form(""),
+        party_size: int = Form(2),
+        time_start: str = Form(""),
+        time_end: str = Form(""),
     ):
-        provider = (provider or "resy").strip().lower()
+        provider_name = (provider or "resy").strip().lower()
         provider_venue_id = provider_venue_id.strip()
         restaurant_name = restaurant_name.strip()
+        venue_slug = venue_slug.strip() or None
+        city_slug = city_slug.strip() or None
         if not provider_venue_id or not restaurant_name:
-            return _redirect("/new", error="Select a restaurant from the search results before creating a watch. No watch was created.")
+            return _redirect("/new", error="Pick a restaurant from the search results first. No watch was created.")
 
-        if provider not in {"resy", "opentable"}:
-            raise HTTPException(400, "Unsupported reservation provider")
-        if provider == "resy" and not RESY_AUTOMATION_ENABLED:
-            return _redirect(
-                "/new",
-                error=(
-                    "Resy automation is paused for account protection. "
-                    "Use Resy manually for now."
-                ),
-            )
-        if provider == "resy" and not db.get_credentials():
-            return _redirect(
-                "/settings",
-                error="Connect your Resy account before creating this watch.",
-            )
-        if provider == "opentable" and not db.get_diner_profile():
-            return _redirect(
-                "/settings",
-                error=(
-                    "Add your diner details once before OpenTable can auto-book "
-                    "tables for you."
-                ),
-            )
+        target = providers.get(provider_name)
+        if target is None:
+            return _redirect("/new", error="That reservation network is not supported.")
+        if not getattr(target, "enabled", lambda: True)():
+            return _redirect("/settings", error=f"{target.label} is switched off. Turn it on in Settings to watch this restaurant.")
+        if provider_name == "resy" and not db.get_credentials():
+            return _redirect("/settings", error="Connect your Resy account before watching a Resy restaurant.")
+        if target.uses_diner_profile and not db.get_diner_profile():
+            return _redirect("/settings", error=f"Add your diner details once so {target.label} tables can be booked for you.")
         if party_size < 1 or party_size > 20:
-            raise HTTPException(400, "Invalid party size")
+            return _redirect("/new", error="Party size must be between 1 and 20.")
 
         try:
             start_date = datetime.strptime(date_start, "%Y-%m-%d").date()
-            end_date = datetime.strptime(date_end, "%Y-%m-%d").date()
+            end_date = datetime.strptime(date_end or date_start, "%Y-%m-%d").date()
             start_minutes = _minutes(time_start)
             end_minutes = _minutes(time_end)
         except ValueError:
-            raise HTTPException(400, "Invalid date or time")
+            return _redirect("/new", error="Choose valid dates and times.")
 
         today = now_local_naive().date()
         if start_date < today:
-            return _redirect("/new", error="The first watch date has already passed.")
+            return _redirect("/new", error="The first date has already passed.")
         if end_date < start_date:
-            return _redirect(
-                "/new", error="End date must be on or after the start date."
-            )
-        date_count = (end_date - start_date).days + 1
-        if date_count > 14:
-            return _redirect(
-                "/new", error="A single watch can cover up to 14 consecutive dates."
-            )
+            return _redirect("/new", error="The end date must be on or after the start date.")
+        if (end_date - start_date).days + 1 > MAX_WATCH_DATES:
+            return _redirect("/new", error=f"One watch can cover up to {MAX_WATCH_DATES} consecutive dates.")
         if end_minutes < start_minutes:
-            return _redirect(
-                "/new", error="End time must be later than the start time."
-            )
+            return _redirect("/new", error="The end time must be later than the start time.")
 
         midpoint = (start_minutes + end_minutes) // 2
         window = max(midpoint - start_minutes, end_minutes - midpoint)
-        preferred_time = _hhmm(midpoint)
         group_id = uuid.uuid4().hex[:16]
 
-        restaurant = db.get_restaurant_by_provider(provider, provider_venue_id)
+        restaurant = db.get_restaurant_by_provider(provider_name, provider_venue_id)
+        updates = {"name": restaurant_name, "provider": provider_name, "provider_venue_id": provider_venue_id}
+        if venue_slug:
+            updates.update(provider_slug=venue_slug, url_slug=venue_slug)
+        if city_slug:
+            updates["city_slug"] = city_slug
 
-        if provider == "resy":
-            rule = resolve_release_rule(
-                restaurant_name.strip(),
-                venue_slug.strip() or None,
+        has_manual_rule = bool(restaurant and restaurant.release_source == MANUAL_RULE_SOURCE)
+        if provider_name == "resy" and not has_manual_rule:
+            try:
+                rule = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        resolve_release_rule,
+                        restaurant_name,
+                        venue_slug or (restaurant.url_slug if restaurant else None),
+                        city_slug or (restaurant.city_slug if restaurant else None),
+                    ),
+                    timeout=8,
+                )
+            except Exception:
+                rule = ReleaseRule(
+                    verified=False, snipeable=False,
+                    note="Exact release timing is not verified yet; continuous watch only.",
+                )
+            keep_existing = bool(restaurant and restaurant.release_verified and not rule.verified)
+            if not keep_existing:
+                updates.update(
+                    release_verified=bool(rule.verified and rule.snipeable),
+                    release_source=rule.source,
+                    release_note=rule.note,
+                )
+                if rule.verified and rule.snipeable and rule.days_in_advance is not None and rule.release_time:
+                    updates.update(
+                        days_in_advance=rule.days_in_advance,
+                        release_time=rule.release_time,
+                        release_pattern=ReleasePattern.DAILY,
+                    )
+        elif provider_name != "resy" and not restaurant:
+            updates.update(
+                release_verified=False,
+                release_source=None,
+                release_note="Continuous watch. No release schedule is assumed.",
             )
-            release_verified = bool(rule.verified and rule.snipeable)
-            release_source = rule.source
-            release_note = rule.note
-            release_time_value = rule.release_time or dt_time(0, 0)
-            release_days = rule.days_in_advance or 14
-        else:
-            rule = None
-            release_verified = False
-            release_source = "OpenTable consumer availability"
-            release_note = (
-                "Continuous OpenTable watch active. Exact drop timing is not "
-                "assumed unless separately verified."
-            )
-            release_time_value = dt_time(0, 0)
-            release_days = 14
-
-        updates = {
-            "name": restaurant_name.strip(),
-            "provider": provider,
-            "provider_venue_id": provider_venue_id,
-            "provider_slug": venue_slug.strip() or None,
-            "url_slug": venue_slug.strip() or None,
-            "release_verified": release_verified,
-            "release_source": release_source,
-            "release_note": release_note,
-        }
-
-        if (
-            provider == "resy"
-            and rule
-            and rule.verified
-            and rule.snipeable
-            and rule.days_in_advance is not None
-            and rule.release_time
-        ):
-            updates.update({
-                "days_in_advance": rule.days_in_advance,
-                "release_time": rule.release_time,
-                "release_pattern": ReleasePattern.DAILY,
-            })
 
         if restaurant:
             restaurant = db.update_restaurant(restaurant.id, **updates)
         else:
-            if provider == "resy":
+            if provider_name == "resy":
                 try:
                     legacy_venue_id = int(provider_venue_id)
                 except ValueError:
-                    raise HTTPException(400, "Invalid Resy venue ID")
+                    return _redirect("/new", error="That Resy restaurant could not be identified. Search again.")
+                existing = db.get_restaurant_by_venue_id(legacy_venue_id)
             else:
-                # Keep the original unique integer venue_id column collision-free
-                # while provider_venue_id stores OpenTable's real RID.
-                digest = hashlib.sha256(
-                    f"{provider}:{provider_venue_id}".encode("utf-8")
-                ).hexdigest()
+                # venue_id is a legacy unique integer column; other providers
+                # get a stable negative number derived from their real ID.
+                digest = hashlib.sha256(f"{provider_name}:{provider_venue_id}".encode()).hexdigest()
                 legacy_venue_id = -int(digest[:12], 16)
+                existing = db.get_restaurant_by_venue_id(legacy_venue_id)
+            if existing:
+                restaurant = db.update_restaurant(existing.id, **updates)
+            else:
+                restaurant = db.add_restaurant(
+                    venue_id=legacy_venue_id,
+                    provider=provider_name,
+                    provider_venue_id=provider_venue_id,
+                    provider_slug=venue_slug,
+                    url_slug=venue_slug,
+                    city_slug=city_slug,
+                    name=restaurant_name,
+                    release_time=updates.get("release_time") or dt_time(0, 0),
+                    days_in_advance=updates.get("days_in_advance") or 14,
+                    release_pattern=ReleasePattern.DAILY,
+                    release_verified=updates.get("release_verified", False),
+                    release_source=updates.get("release_source"),
+                    release_note=updates.get("release_note"),
+                )
 
-            restaurant = db.add_restaurant(
-                venue_id=legacy_venue_id,
-                provider=provider,
-                provider_venue_id=provider_venue_id,
-                provider_slug=venue_slug.strip() or None,
-                name=restaurant_name.strip(),
-                release_time=release_time_value,
-                days_in_advance=release_days,
-                release_pattern=ReleasePattern.DAILY,
-                city="New York",
-                release_verified=release_verified,
-                release_source=release_source,
-                release_note=release_note,
-                url_slug=venue_slug.strip() or None,
-            )
-
-        drop_count = 0
-        current_date = start_date
-        while current_date <= end_date:
+        current = start_date
+        while current <= end_date:
             db.add_monitor(
                 restaurant_id=restaurant.id,
-                target_date=current_date,
+                target_date=current,
                 party_size=party_size,
-                preferred_time=preferred_time,
+                preferred_time=_hhmm(midpoint),
                 time_window=window,
-                table_type=None,
                 watch_group_id=group_id,
                 time_start=time_start,
                 time_end=time_end,
             )
+            current += timedelta(days=1)
 
-            if provider == "resy" and _has_verified_drop_rule(restaurant):
-                snipe_at = db.calculate_snipe_time(restaurant, current_date)
-                if snipe_at > now_local_naive():
-                    reservation = db.schedule_reservation(
-                        restaurant_id=restaurant.id,
-                        target_date=current_date,
-                        party_size=party_size,
-                        snipe_at=snipe_at,
-                        preferred_times=[{
-                            "time": preferred_time,
-                            "window_minutes": window,
-                            "table_type": None,
-                        }],
-                    )
-                    daemon.schedule_job(reservation)
-                    drop_count += 1
+        drop_count = daemon.arm_drop_jobs(restaurant.id) if provider_name == "resy" else 0
 
-            current_date += timedelta(days=1)
-
-        immediate = daemon.check_watch_group_now(group_id)
+        # Check right away, but never make the user wait on a slow provider:
+        # after a few seconds the check simply continues in the background.
+        try:
+            immediate = await asyncio.wait_for(
+                asyncio.to_thread(daemon.check_watch_group_now, group_id), timeout=20
+            )
+        except asyncio.TimeoutError:
+            immediate = {"status": "pending"}
+        except Exception:
+            logger.exception("Immediate watch check failed")
+            immediate = {"status": "error", "message": "the first check hit an unexpected error"}
 
         date_label = (
             start_date.strftime("%b %-d")
@@ -911,62 +733,56 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
             else f"{start_date.strftime('%b %-d')}–{end_date.strftime('%b %-d')}"
         )
         time_label = f"{_clock_label(time_start)}–{_clock_label(time_end)}"
+        summary = f"{restaurant.name}, {date_label}, {time_label}"
 
-        if immediate.get("status") == "booked":
-            raw_booked = str(immediate.get("time") or "")
-            try:
-                booked_clock = (
-                    raw_booked.split(" ")[1][:5]
-                    if " " in raw_booked and "-" in raw_booked.split(" ")[0]
-                    else raw_booked[:5]
-                )
-                booked_label = _clock_label(booked_clock)
-            except Exception:
-                booked_label = raw_booked
-            booked_date = datetime.strptime(
-                immediate["date"], "%Y-%m-%d"
-            ).strftime("%a, %b %-d")
+        status = immediate.get("status")
+        if status == "booked":
+            invalidate_account_cache()
+            booked_date = datetime.strptime(immediate["date"], "%Y-%m-%d").strftime("%a, %b %-d")
             return _redirect(
                 "/",
-                message=(
-                    f"BOOKED — {restaurant.name}, {booked_date} at "
-                    f"{booked_label} for {party_size}."
-                ),
+                message=f"Booked! {restaurant.name}, {booked_date} at {_clock_label(immediate.get('time'))} for {party_size}.",
             )
-
-        if immediate.get("status") == "error":
+        if status == "error":
             return _redirect(
                 "/",
-                error=(
-                    f"Could not complete the immediate availability check: "
-                    f"{immediate.get('message', 'unknown error')}. "
-                    "The watch remains saved."
-                ),
+                error=f"Watch saved for {summary}, but the first check could not run: {immediate.get('message', 'unknown error')}",
             )
+        if status == "action":
+            return _redirect("/", message=f"A table is open for {summary}, but it needs you to finish. See the watch below.")
+        if status == "pending":
+            return _redirect("/", message=f"Watching {summary}. The first check is still running.")
+        extra = (
+            f" {drop_count} drop {'snipe is' if drop_count == 1 else 'snipes are'} also armed."
+            if drop_count else ""
+        )
+        return _redirect("/", message=f"Nothing open right now for {summary}. Watching continuously.{extra}")
 
-        if drop_count:
-            message = (
-                f"No qualifying table is available right now for {restaurant.name}, "
-                f"{date_label}, {time_label}. Watching continuously; {drop_count} "
-                f"verified drop {'attempt is' if drop_count == 1 else 'attempts are'} "
-                "also armed."
-            )
-        else:
-            message = (
-                f"No qualifying table is available right now for {restaurant.name}, "
-                f"{date_label}, {time_label}. Watching continuously."
-            )
-        return _redirect("/", message=message)
+    # ------------------------------------------------------------ cancel / stop
+
+    @app.post("/watch-groups/{group_id}/cancel")
+    async def cancel_watch_group(group_id: str):
+        stop_group(group_id, "Stopped by you.")
+        return _redirect("/", message="Watch stopped.")
+
+    @app.post("/monitors/{monitor_id}/cancel")
+    async def cancel_monitor(monitor_id: int):
+        monitor = db.get_monitor(monitor_id)
+        if monitor:
+            if monitor.watch_group_id:
+                stop_group(monitor.watch_group_id, "Stopped by you.")
+            else:
+                db.cancel_monitor(monitor_id, note="Stopped by you.")
+                daemon._cancel_group_snipes(monitor, "Cancelled with watch")
+        return _redirect("/", message="Watch stopped.")
 
     @app.post("/snipes/{reservation_id}/cancel")
     async def cancel_snipe(reservation_id: int):
         db.update_reservation_status(
-            reservation_id,
-            ReservationStatus.CANCELLED,
-            result_message="Cancelled by user",
+            reservation_id, ReservationStatus.CANCELLED, result_message="Cancelled by user"
         )
         daemon.cancel_job(reservation_id)
-        return _redirect("/", message="Snipe cancelled.")
+        return _redirect("/", message="Drop snipe cancelled.")
 
     @app.post("/snipes/{reservation_id}/delete")
     async def delete_snipe(reservation_id: int):
@@ -974,282 +790,182 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
         db.delete_reservation(reservation_id)
         return _redirect("/", message="Removed.")
 
-    @app.post("/resy-reservations/{reservation_id}/cancel")
-    async def cancel_live_resy_reservation(reservation_id: str):
-        if not RESY_AUTOMATION_ENABLED:
-            return _redirect(
-                "/",
-                error="Resy automation is paused. Cancel this reservation directly in Resy.",
-            )
-        stored = db.get_credentials()
-        if not stored:
-            return _redirect("/", error="Reconnect your Resy account before cancelling.")
+    @app.post("/reservations/cancel")
+    async def cancel_reservation(provider: str = Form(...), reference: str = Form(...)):
+        target = providers.get(provider)
+        if target is None:
+            return _redirect("/", error="Unknown reservation network.")
 
-        creds = ResyCredentials(
-            api_key=stored.api_key,
-            auth_token=stored.auth_token,
-            payment_method_id=stored.payment_method_id,
-        )
-
-        try:
-            with ResyClient(creds) as client:
-                current = client.get_reservations()
-                live = next(
-                    (
-                        r for r in current
-                        if str(r.get("reservation_id")) == str(reservation_id)
-                    ),
-                    None,
-                )
-                if not live:
-                    return _redirect(
-                        "/",
-                        error="That reservation is no longer active in your Resy account.",
-                    )
-
-                if not live.get("cancellation_allowed", False):
-                    cutoff = live.get("cancellation_cutoff")
-                    detail = f" Cancellation cutoff: {cutoff}." if cutoff else ""
-                    return _redirect(
-                        "/",
-                        error=f"Resy is not allowing cancellation for this reservation right now.{detail}",
-                    )
-
-                token = live.get("resy_token")
-                if not token:
-                    return _redirect("/", error="Resy did not provide a cancellation token.")
-
-                client.cancel_reservation(token)
-
-            # Preserve bot history and mark matching bot-created booking
-            # cancelled when this live reservation originated here.
-            live_date = str(live.get("date") or "")
-            live_time = _time_key(live.get("time"))
+        def work() -> tuple[bool, str]:
+            try:
+                current = target.list_reservations()
+            except ProviderError as exc:
+                return False, f"Could not reach {target.label}: {exc}"
+            live = next((r for r in current if r.reference == reference), None)
+            if not live:
+                return False, f"That reservation is no longer active on {target.label}."
+            if not live.can_cancel:
+                cutoff = f" Cancellation cutoff: {live.cancel_cutoff}." if live.cancel_cutoff else ""
+                return False, f"{target.label} is not allowing cancellation for this reservation right now.{cutoff}"
+            try:
+                target.cancel(reference)
+            except ProviderError as exc:
+                return False, f"{target.label} cancellation failed: {exc}"
             for h in db.get_history(limit=200):
-                if not h.success:
+                if not h.success or h.cancelled_at or (h.provider or "resy") != target.name:
                     continue
-                if (
-                    h.resy_token == token
-                    or (
-                        str(h.venue_id) == str(live.get("venue_id") or "")
-                        and h.target_date.isoformat() == live_date
-                        and int(h.party_size or 0) == int(live.get("party_size") or 0)
-                        and _time_key(h.booked_time) == live_time
-                    )
+                if h.resy_token == reference or h.provider_confirmation == reference or (
+                    str(h.venue_id) == live.venue_id
+                    and h.target_date == live.day
+                    and _time_key(h.booked_time) == live.time
                 ):
-                    db.mark_history_cancelled(
-                        h.id,
-                        message="Cancelled directly from Reservation Sniper",
-                    )
-
-            return _redirect(
-                "/",
-                message=(
-                    f"Cancelled — {live.get('venue_name', 'reservation')} "
-                    f"on {live.get('date')} at {clock(live.get('time'))}."
-                ),
+                    db.mark_history_cancelled(h.id, message="Cancelled from Reservation Sniper")
+            return True, (
+                f"Cancelled {live.venue_name} on {live.day.strftime('%b %-d')} at {_clock_label(live.time)}."
             )
-        except Exception as exc:
-            return _redirect("/", error=f"Resy cancellation failed: {str(exc)}")
 
-    @app.post("/bookings/{history_id}/cancel")
-    async def cancel_booked_reservation(history_id: int):
-        if not RESY_AUTOMATION_ENABLED:
-            return _redirect(
-                "/",
-                error="Resy automation is paused. Manage this reservation directly in Resy.",
-            )
-        history = db.get_history_by_id(history_id)
-        if not history or not history.success or not history.resy_token:
-            return _redirect("/", error="That booking could not be found.")
-        if history.cancelled_at:
-            return _redirect("/", message=f"{history.restaurant_name} is already marked cancelled.")
+        ok, text = await asyncio.to_thread(work)
+        invalidate_account_cache()
+        return _redirect("/", message=text if ok else None, error=None if ok else text)
 
-        stored = db.get_credentials()
-        if not stored:
-            return _redirect("/", error="Reconnect your Resy account before cancelling.")
+    # ------------------------------------------------------------ activity
 
-        creds = ResyCredentials(
-            api_key=stored.api_key,
-            auth_token=stored.auth_token,
-            payment_method_id=stored.payment_method_id,
+    @app.get("/activity", response_class=HTMLResponse)
+    async def activity(request: Request):
+        return render(
+            request,
+            "activity.html",
+            "settings",
+            history=db.get_history(limit=60),
+            logs=db.get_snipe_logs(limit=120),
+            provider_labels={p.name: p.label for p in providers.all()},
         )
-        try:
-            with ResyClient(creds) as client:
-                current = client.get_reservations()
-                live = next(
-                    (r for r in current if r.get("resy_token") == history.resy_token),
-                    None,
-                )
-                if not live:
-                    return _redirect(
-                        "/",
-                        error=(
-                            f"{history.restaurant_name} is not currently listed as an active "
-                            "upcoming reservation in Resy. It may already be cancelled or changed."
-                        ),
-                    )
-                if not live.get("cancellation_allowed", False):
-                    cutoff = live.get("cancellation_cutoff")
-                    detail = f" Cancellation cutoff: {cutoff}." if cutoff else ""
-                    return _redirect(
-                        "/",
-                        error=f"Resy is not allowing cancellation for this reservation right now.{detail}",
-                    )
 
-                client.cancel_reservation(history.resy_token)
-
-            db.mark_history_cancelled(
-                history_id,
-                message="Cancelled directly from Reservation Sniper",
-            )
-            return _redirect(
-                "/",
-                message=f"Cancelled — {history.restaurant_name} on {history.target_date.strftime('%b %-d')}.",
-            )
-        except Exception as exc:
-            return _redirect(
-                "/",
-                error=f"Resy cancellation failed: {str(exc)}",
-            )
-
-    @app.post("/watch-groups/{group_id}/cancel")
-    async def cancel_watch_group(group_id: str):
-        monitors = [m for m in db.get_monitors() if m.watch_group_id == group_id]
-        for monitor in monitors:
-            if monitor.status == MonitorStatus.ACTIVE:
-                db.cancel_monitor(monitor.id)
-        dates = {m.target_date for m in monitors}
-        if monitors:
-            restaurant_id = monitors[0].restaurant_id
-            party_size = monitors[0].party_size
-            for reservation in db.get_pending_reservations():
-                if (
-                    reservation.restaurant_id == restaurant_id
-                    and reservation.party_size == party_size
-                    and reservation.target_date in dates
-                ):
-                    db.update_reservation_status(
-                        reservation.id,
-                        ReservationStatus.CANCELLED,
-                        result_message="Cancelled with range watch",
-                    )
-                    daemon.cancel_job(reservation.id)
-        return _redirect("/", message="Watch stopped.")
-
-    @app.post("/monitors/{monitor_id}/cancel")
-    async def cancel_monitor(monitor_id: int):
-        monitor = next((m for m in db.get_monitors() if m.id == monitor_id), None)
-        if monitor:
-            for reservation in db.get_pending_reservations():
-                if _watch_matches_snipe(monitor, reservation):
-                    db.update_reservation_status(
-                        reservation.id,
-                        ReservationStatus.CANCELLED,
-                        result_message="Cancelled with watch",
-                    )
-                    daemon.cancel_job(reservation.id)
-        db.cancel_monitor(monitor_id)
-        return _redirect("/", message="Watch stopped.")
+    # ------------------------------------------------------------ settings
 
     @app.get("/settings", response_class=HTMLResponse)
     async def settings(request: Request):
-        creds = db.get_credentials()
-        profile = db.get_diner_profile()
-        restaurants = db.get_restaurants()
-        return templates.TemplateResponse(
-            request=request,
-            name="settings.html",
-            context=common_context(
-                request,
-                "settings",
-                credentials=creds,
-                diner_profile=profile,
-                resy_automation_enabled=RESY_AUTOMATION_ENABLED,
-                restaurants=restaurants,
-                data_dir=str(DATA_DIR),
-                has_volume=bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH")),
-            ),
+        return render(
+            request,
+            "settings.html",
+            "settings",
+            credentials=db.get_credentials(),
+            diner_profile=db.get_diner_profile(),
+            providers={c["name"]: c for c in provider_cards()},
+            restaurants=sorted(db.get_restaurants(), key=lambda r: r.name.lower()),
+            notify_url=notifications.notify_url(db),
+            data_dir=str(DATA_DIR),
+            has_volume=bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH")),
+            manual_source=MANUAL_RULE_SOURCE,
         )
 
     @app.post("/settings/diner-profile")
     async def settings_diner_profile(
-        first_name: str = Form(...),
-        last_name: str = Form(...),
-        email: str = Form(...),
-        phone: str = Form(...),
+        first_name: str = Form(""),
+        last_name: str = Form(""),
+        email: str = Form(""),
+        phone: str = Form(""),
     ):
-        first_name = first_name.strip()
-        last_name = last_name.strip()
-        email = email.strip()
-        phone = phone.strip()
+        first_name, last_name, email, phone = (v.strip() for v in (first_name, last_name, email, phone))
         if not all((first_name, last_name, email, phone)):
-            return _redirect(
-                "/settings",
-                error="Name, email, and phone are required for auto-booking.",
-            )
-        db.save_diner_profile(
-            first_name=first_name,
-            last_name=last_name,
-            email=email,
-            phone=phone,
-        )
-        return _redirect(
-            "/settings",
-            message="Diner details saved for automatic checkout.",
-        )
+            return _redirect("/settings", error="Name, email, and phone are all required.")
+        if "@" not in email or len(re.sub(r"\D", "", phone)) < 10:
+            return _redirect("/settings", error="Enter a valid email and a phone number with area code.")
+        db.save_diner_profile(first_name=first_name, last_name=last_name, email=email, phone=phone)
+        return _redirect("/settings", message="Diner details saved.")
 
     @app.post("/settings/resy-login")
     async def settings_resy_login(email: str = Form(...), password: str = Form(...)):
-        if not RESY_AUTOMATION_ENABLED:
-            return _redirect(
-                "/settings",
-                error="Resy automation is paused for account protection.",
-            )
         try:
-            creds = resy_login(email.strip(), password)
-            db.save_credentials(
-                api_key=creds.api_key,
-                auth_token=creds.auth_token,
-                payment_method_id=creds.payment_method_id,
-                email=email.strip(),
-            )
-            daemon.refresh_credentials()
-            daemon.load_pending_jobs()
-            return _redirect("/settings", message="Resy connected successfully.")
+            creds = await asyncio.to_thread(resy_login, email.strip(), password)
         except AuthenticationError as exc:
             return _redirect("/settings", error=str(exc))
         except Exception:
-            return _redirect("/settings", error="Resy login failed. Check your credentials and try again.")
+            return _redirect("/settings", error="Could not reach Resy to log in. Try again.")
+        db.save_credentials(
+            api_key=creds.api_key,
+            auth_token=creds.auth_token,
+            payment_method_id=creds.payment_method_id,
+            email=email.strip(),
+        )
+        resy = providers.get("resy")
+        resy.credentials_changed()
+        resy.set_enabled(True)
+        daemon.load_pending_jobs()
+        daemon.arm_drop_jobs()
+        invalidate_account_cache()
+        return _redirect("/settings", message="Resy connected.")
 
     @app.post("/settings/resy-test")
     async def settings_resy_test():
-        if not RESY_AUTOMATION_ENABLED:
-            return _redirect(
-                "/settings",
-                error="Resy automation is paused for account protection.",
-            )
-        stored = db.get_credentials()
-        if not stored:
+        resy = providers.get("resy")
+        if not db.get_credentials():
             return _redirect("/settings", error="No Resy account connected.")
-        creds = ResyCredentials(
-            api_key=stored.api_key,
-            auth_token=stored.auth_token,
-            payment_method_id=stored.payment_method_id,
-        )
+
+        def work():
+            resy.resume()
+            resy.list_reservations()
+
         try:
-            with ResyClient(creds) as client:
-                ok = client.test_credentials()
-            return _redirect("/settings", message="Resy connection is healthy." if ok else None,
-                             error=None if ok else "Resy session expired. Log in again.")
-        except Exception:
-            return _redirect("/settings", error="Could not reach Resy. Try again.")
+            await asyncio.to_thread(work)
+        except ProviderError as exc:
+            return _redirect("/settings", error=f"Resy check failed: {exc}")
+        return _redirect("/settings", message="Resy connection is healthy.")
 
     @app.post("/settings/resy-logout")
     async def settings_resy_logout():
         db.delete_credentials()
-        daemon.refresh_credentials()
+        providers.get("resy").credentials_changed()
+        invalidate_account_cache()
         return _redirect("/settings", message="Resy disconnected.")
+
+    @app.post("/settings/providers/{name}/toggle")
+    async def settings_provider_toggle(name: str, enabled: str = Form("0")):
+        target = providers.get(name)
+        if target is None or not hasattr(target, "set_enabled"):
+            raise HTTPException(404, "Unknown provider")
+        turn_on = enabled == "1"
+        target.set_enabled(turn_on)
+        invalidate_account_cache()
+        if turn_on:
+            daemon.poll_monitors_now()
+        return _redirect("/settings", message=f"{target.label} is now {'on' if turn_on else 'off'}.")
+
+    @app.post("/settings/providers/{name}/resume")
+    async def settings_provider_resume(name: str):
+        target = providers.get(name)
+        if target is None:
+            raise HTTPException(404, "Unknown provider")
+        target.resume()
+        daemon.poll_monitors_now()
+        return _redirect("/settings", message=f"{target.label} will be tried again on the next check.")
+
+    @app.post("/settings/diagnostics")
+    async def settings_diagnostics():
+        target = providers.get("opentable")
+        if target is None or not hasattr(target, "diagnose"):
+            raise HTTPException(404, "Diagnostics unavailable")
+        report = await asyncio.to_thread(target.diagnose)
+        parts = [
+            f"Browser: {'OK' if report.get('browser') else 'failed'}",
+            f"Internet: {'OK' if report.get('internet') else 'failed'}",
+            f"OpenTable: {'OK' if report.get('opentable') else 'not reachable'}",
+        ]
+        text = " · ".join(parts) + (f". {report['detail']}" if report.get("detail") else "")
+        if report.get("opentable"):
+            return _redirect("/settings", message=text)
+        return _redirect("/settings", error=text)
+
+    @app.post("/settings/notifications")
+    async def settings_notifications(url: str = Form("")):
+        url = url.strip()
+        if url and not url.lower().startswith("https://"):
+            return _redirect("/settings", error="The notification address must start with https://")
+        db.set_setting(notifications.SETTING_URL, url)
+        if url:
+            notifications.send(db, "Reservation Sniper", "Notifications are on. You will hear about bookings and tables that need you.")
+            return _redirect("/settings", message="Notifications saved. A test message was sent.")
+        return _redirect("/settings", message="Notifications turned off.")
 
     @app.post("/restaurants/{restaurant_id}/rule")
     async def update_release_rule(
@@ -1261,17 +977,50 @@ def create_app(db: Database | None = None, daemon: SchedulerDaemon | None = None
         if not restaurant:
             raise HTTPException(404, "Restaurant not found")
         try:
-            t = datetime.strptime(release_time, "%H:%M").time()
+            release_clock = datetime.strptime(release_time, "%H:%M").time()
         except ValueError:
-            raise HTTPException(400, "Invalid time")
-        db.update_restaurant(restaurant_id, days_in_advance=release_days, release_time=t)
-        updated_restaurant = db.get_restaurant(restaurant_id)
-        for res in db.get_scheduled_reservations(ReservationStatus.PENDING):
-            if res.restaurant_id == restaurant_id:
-                new_fire = db.calculate_snipe_time(updated_restaurant, res.target_date)
-                updated = db.update_reservation(res.id, snipe_at=new_fire)
-                if RESY_AUTOMATION_ENABLED and updated and new_fire > now_local_naive():
-                    daemon.schedule_job(updated)
-        return _redirect("/settings", message=f"Updated release rule for {restaurant.name}.")
+            return _redirect("/settings", error="Enter the release time as HH:MM.")
+        if release_days < 0 or release_days > 365:
+            return _redirect("/settings", error="Days in advance must be between 0 and 365.")
+        db.update_restaurant(
+            restaurant_id,
+            days_in_advance=release_days,
+            release_time=release_clock,
+            release_pattern=ReleasePattern.DAILY,
+            release_verified=True,
+            release_source=MANUAL_RULE_SOURCE,
+            release_note=f"Set by you: {release_days} days ahead at {_clock_label(release_time)}.",
+        )
+        daemon.load_pending_jobs()
+        armed = daemon.arm_drop_jobs(restaurant_id)
+        extra = f" {armed} drop {'snipe' if armed == 1 else 'snipes'} armed." if armed else ""
+        return _redirect("/settings", message=f"Release rule saved for {restaurant.name}.{extra}")
+
+    @app.post("/restaurants/{restaurant_id}/rule/clear")
+    async def clear_release_rule(restaurant_id: int):
+        restaurant = db.get_restaurant(restaurant_id)
+        if not restaurant:
+            raise HTTPException(404, "Restaurant not found")
+        db.update_restaurant(
+            restaurant_id,
+            release_verified=False,
+            release_source=None,
+            release_note="Exact release timing is not verified; continuous watch only.",
+        )
+        daemon.reconcile_drop_jobs()
+        return _redirect("/settings", message=f"Release rule cleared for {restaurant.name}.")
+
+    @app.post("/restaurants/{restaurant_id}/delete")
+    async def delete_restaurant(restaurant_id: int):
+        restaurant = db.get_restaurant(restaurant_id)
+        if not restaurant:
+            raise HTTPException(404, "Restaurant not found")
+        if any(m.restaurant_id == restaurant_id for m in db.get_active_monitors()):
+            return _redirect("/settings", error=f"Stop the active watch for {restaurant.name} before removing it.")
+        for monitor in db.get_monitors():
+            if monitor.restaurant_id == restaurant_id:
+                db.delete_monitor(monitor.id)
+        db.delete_restaurant(restaurant_id)
+        return _redirect("/settings", message=f"Removed {restaurant.name}.")
 
     return app

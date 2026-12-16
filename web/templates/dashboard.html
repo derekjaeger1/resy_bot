@@ -1,89 +1,84 @@
 {% extends "base.html" %}
-{% block title %}My Watches{% endblock %}
+{% block title %}Reservation Sniper{% endblock %}
 {% block content %}
 <section class="home-hero">
-  {% if not has_booking_profile %}
+  {% if not any_provider_ready %}
     <h1>Set up booking to start.</h1>
-    <p>Search across reservation networks, watch date ranges, and auto-book qualifying tables.</p>
+    <p>Connect Resy or add your diner details for OpenTable, then watch any restaurant.</p>
     <a class="cta" href="/settings">Set up booking</a>
   {% else %}
     <div>
       <span class="eyebrow">RESERVATION WATCHER</span>
       <h1>Your tables, handled.</h1>
-      <p>Search now. If nothing is open, we keep watching your whole date and time range.</p>
+      <p>Pick a restaurant, your dates and a time window. We book the first table that fits.</p>
     </div>
     <a class="cta compact" href="/new">＋ Find a table</a>
   {% endif %}
 </section>
 
-{% if not has_volume %}
-<div class="notice"><strong>Storage warning:</strong> persistent storage is not detected.</div>
+{% if not has_volume and not simulation %}
+<div class="notice"><strong>Storage warning:</strong> no persistent volume detected. Watches may be lost when the app redeploys.</div>
 {% endif %}
+
+<div class="provider-strip">
+  {% for p in providers %}
+    <a href="/settings#provider-{{ p.name }}" class="provider-chip {{ 'ok' if p.ready else 'off' }}" title="{{ p.detail }}">
+      <span class="dot"></span>{{ p.label }} · {{ p.summary }}
+    </a>
+  {% endfor %}
+</div>
 
 <div class="section-title reservation-section-title">
   <div>
     <span class="eyebrow">YOUR TABLES</span>
     <h2>Upcoming reservations</h2>
   </div>
-  <span class="reservation-count">{{ account_reservations|length }}</span>
+  <span class="reservation-count">{{ wallet|length }}</span>
 </div>
 
-{% if has_credentials and not live_resy_ok %}
-<div class="notice">I couldn’t refresh your live Resy reservations right now. Your watches are still running.</div>
+{% if failed_providers %}
+<div class="notice">Could not refresh your {{ failed_providers|join(' and ') }} reservations just now. Your watches keep running.</div>
 {% endif %}
 
-{% if account_reservations %}
+{% if wallet %}
 <div class="reservation-wallet">
-  {% for item in account_reservations %}
-    {% set r = item.live %}
+  {% for r in wallet %}
     <article class="reservation-ticket">
       <div class="reservation-date-tile">
-        <span class="reservation-month">{{ item.date_obj.strftime('%b')|upper }}</span>
-        <strong>{{ item.date_obj.strftime('%-d') }}</strong>
-        <span class="reservation-day">{{ item.date_obj.strftime('%a') }}</span>
+        <span class="reservation-month">{{ r.day.strftime('%b')|upper }}</span>
+        <strong>{{ r.day.strftime('%-d') }}</strong>
+        <span class="reservation-day">{{ r.day.strftime('%a') }}</span>
       </div>
-
       <div class="reservation-ticket-body">
         <div class="reservation-ticket-top">
           <div class="reservation-ticket-copy">
             <h3>{{ r.venue_name }}</h3>
             <div class="reservation-subline">
-              {% if r.neighborhood %}{{ r.neighborhood }} · {% endif %}
-              {{ r.party_size }} guest{{ '' if r.party_size==1 else 's' }}
+              {{ r.provider_label }} · {{ r.party_size }} guest{{ '' if r.party_size==1 else 's' }}
+              {% if r.neighborhood %} · {{ r.neighborhood }}{% endif %}
               {% if r.table_type %} · {{ r.table_type }}{% endif %}
             </div>
           </div>
-
-          {% if item.booked_by_sniper %}
-            <span class="sniper-badge">SNIPER</span>
-          {% endif %}
+          {% if r.booked_by_sniper %}<span class="sniper-badge">SNIPER</span>{% endif %}
         </div>
-
         <div class="reservation-ticket-bottom">
           <div class="reservation-time-block">
-            <span class="reservation-time">{{ item.time_label }}</span>
-            <span class="reservation-date-full">{{ item.date_obj.strftime('%A, %B %-d') }}</span>
+            <span class="reservation-time">{{ r.time_label }}</span>
+            <span class="reservation-date-full">{{ r.day.strftime('%A, %B %-d') }}</span>
           </div>
-
-          {% if item.provider == 'resy' and item.can_cancel %}
-          <form method="post"
-                action="/resy-reservations/{{ r.reservation_id }}/cancel"
-                data-cancel-booking
-                data-restaurant="{{ r.venue_name }}"
-                data-date="{{ item.date_obj.strftime('%b %-d') }}"
-                data-time="{{ item.time_label }}">
+          {% if r.can_cancel %}
+          <form method="post" action="/reservations/cancel" data-confirm="Cancel {{ r.venue_name }} on {{ r.day.strftime('%b %-d') }} at {{ r.time_label }}? This cancels the reservation on {{ r.provider_label }}. Any cancellation fee still applies.">
+            <input type="hidden" name="provider" value="{{ r.provider }}">
+            <input type="hidden" name="reference" value="{{ r.reference }}">
             <button class="cancel-reservation-button" type="submit">Cancel</button>
           </form>
-          {% elif item.provider == 'opentable' and item.manage_url %}
-            <a class="cancel-reservation-button reservation-manage-link" href="{{ item.manage_url }}" target="_blank" rel="noopener">Manage</a>
+          {% elif r.manage_url %}
+            <a class="cancel-reservation-button reservation-manage-link" href="{{ r.manage_url }}" target="_blank" rel="noopener">Manage</a>
           {% else %}
             <span class="cancel-unavailable">Booked</span>
           {% endif %}
         </div>
-
-        {% if r.cancellation_cutoff %}
-          <div class="reservation-policy">Cancel by {{ r.cancellation_cutoff }}</div>
-        {% endif %}
+        {% if r.cancel_cutoff %}<div class="reservation-policy">Cancel by {{ r.cancel_cutoff }}</div>{% endif %}
       </div>
     </article>
   {% endfor %}
@@ -92,7 +87,7 @@
 <div class="empty-state reservation-empty">
   <div class="empty-icon">◷</div>
   <h3>No upcoming reservations</h3>
-  <p>Upcoming reservations booked or connected through the app will appear here automatically.</p>
+  <p>Tables booked here, and reservations on your connected accounts, show up in this list.</p>
 </div>
 {% endif %}
 
@@ -114,40 +109,32 @@
               {{ group.date_start.strftime('%b %-d') }}–{{ group.date_end.strftime('%b %-d') }}
             {% endif %}
             · {{ group.party_size }} guest{{ '' if group.party_size==1 else 's' }}
+            {% if group.provider_label %} · {{ group.provider_label }}{% endif %}
           </div>
         </div>
-        <span class="status watching">WATCHING</span>
+        <span class="status watching" data-group-status>WATCHING</span>
       </div>
 
       <div class="watch-time">{{ group.time_start_label }}–{{ group.time_end_label }}</div>
-      <div class="watch-exact">{{ group.date_count }} date{{ '' if group.date_count==1 else 's' }} · first qualifying table wins</div>
+      <div class="watch-exact">{{ group.date_count }} date{{ '' if group.date_count==1 else 's' }} · books one table, then stops</div>
 
       {% if group.boosts %}
         <div class="boost-row">
-          ⚡ Verified drop boost armed for {{ group.boosts|length }} date{{ '' if group.boosts|length==1 else 's' }}
-          · next {{ group.boosts[0].snipe_at.strftime('%b %-d at %-I:%M %p') }} ET
+          ⚡ Drop snipe armed for {{ group.boosts|length }} date{{ '' if group.boosts|length==1 else 's' }}
+          · next {{ group.boosts[0].snipe_at.strftime('%b %-d at %-I:%M %p') }}
         </div>
-      {% else %}
-        <div class="boost-row neutral">↻ Continuous availability watch active</div>
-      {% endif %}
-
-      {% if group.last_checked %}
-        <div class="last-check">Last checked {{ group.last_checked.strftime('%-I:%M %p') }} ET · {{ group.checks }} total checks</div>
-      {% else %}
-        <div class="last-check">Checking current availability now</div>
       {% endif %}
 
       <div class="live-feed" data-live-group="{{ group.id }}">
         <div class="live-feed-head">
-          <span>Latest watcher check</span>
-          <span class="live-feed-time">Loading…</span>
+          <span>Latest check</span>
+          <span class="live-feed-time">{% if group.last_checked %}Checked {{ group.last_checked.strftime('%-I:%M %p') }}{% else %}Checking now…{% endif %}</span>
         </div>
-        <div class="live-feed-slots">
-          <span class="live-empty">Waiting for watcher result…</span>
-        </div>
+        <div class="live-feed-slots"><span class="live-empty">Loading…</span></div>
       </div>
 
-      <form method="post" action="/watch-groups/{{ group.id }}/cancel">
+      <form method="post" action="{% if group.legacy_monitor_id %}/monitors/{{ group.legacy_monitor_id }}/cancel{% else %}/watch-groups/{{ group.id }}/cancel{% endif %}"
+            data-confirm="Stop watching {{ group.restaurant.name if group.restaurant else 'this restaurant' }}?">
         <button class="text-button" type="submit">Stop watching</button>
       </form>
     </article>
@@ -162,42 +149,47 @@
 {% endif %}
 
 {% if orphan_snipes %}
-<div class="section-title"><h2>Legacy scheduled jobs</h2></div>
+<div class="section-title"><h2>Scheduled drop snipes</h2></div>
 {% for res in orphan_snipes %}
   {% set restaurant = restaurant_map.get(res.restaurant_id) %}
   <article class="watch-card">
     <div class="watch-card-top">
       <div>
         <div class="watch-restaurant">{{ restaurant.name if restaurant else 'Restaurant' }}</div>
-        <div class="watch-date">{{ res.target_date.strftime('%A, %B %-d') }} · {{ res.party_size }} guests</div>
+        <div class="watch-date">{{ res.target_date.strftime('%A, %B %-d') }} · {{ res.party_size }} guest{{ '' if res.party_size==1 else 's' }}</div>
       </div>
       <span class="status armed">ARMED</span>
     </div>
-    <div class="boost-row">⚡ Fires {{ res.snipe_at.strftime('%b %-d at %-I:%M %p') }} ET</div>
+    <div class="boost-row">⚡ Fires {{ res.snipe_at.strftime('%b %-d at %-I:%M %p') }}</div>
     <form method="post" action="/snipes/{{ res.id }}/cancel"><button class="text-button" type="submit">Cancel</button></form>
   </article>
 {% endfor %}
 {% endif %}
 
-<div class="section-title"><h2>Watch history</h2></div>
-{% if recent_monitors %}
-  {% for monitor in recent_monitors[:6] %}
-    {% set restaurant = restaurant_map.get(monitor.restaurant_id) %}
+{% if watch_history %}
+<div class="section-title"><h2>Recent watches</h2><a class="subtle link" href="/activity">All activity</a></div>
+<div class="history-list">
+  {% for entry in watch_history %}
     <article class="history-row">
-      <div>
-        <div class="watch-restaurant">{{ restaurant.name if restaurant else 'Restaurant' }}</div>
-        <div class="watch-date">{{ monitor.target_date.strftime('%b %-d') }} · {{ monitor.party_size }} guests</div>
+      <div class="grow">
+        <div class="watch-restaurant">{{ entry.restaurant.name if entry.restaurant else 'Restaurant' }}</div>
+        <div class="watch-date">
+          {% if entry.booked %}
+            Booked {{ entry.booked[0].strftime('%a, %b %-d') }} at {{ entry.booked[1] }}
+          {% elif entry.date_start == entry.date_end %}
+            {{ entry.date_start.strftime('%b %-d') }}
+          {% else %}
+            {{ entry.date_start.strftime('%b %-d') }}–{{ entry.date_end.strftime('%b %-d') }}
+          {% endif %}
+          · {{ entry.party_size }} guest{{ '' if entry.party_size==1 else 's' }}
+        </div>
+        {% if entry.note and entry.status != 'booked' and entry.note != 'Stopped by you.' %}<div class="history-note">{{ entry.note }}</div>{% endif %}
       </div>
-      {% if monitor.status.value=='expired' %}
-        <span class="status failed">EXPIRED</span>
-      {% elif monitor.status.value=='cancelled' %}
-        <span class="status">STOPPED</span>
-      {% else %}
-        <span class="status">{{ monitor.status.value|upper }}</span>
-      {% endif %}
+      {% if entry.status == 'booked' %}<span class="status booked">BOOKED</span>
+      {% elif entry.status == 'expired' %}<span class="status failed">EXPIRED</span>
+      {% else %}<span class="status">STOPPED</span>{% endif %}
     </article>
   {% endfor %}
-{% else %}
-  <div class="card empty">No watch history yet.</div>
+</div>
 {% endif %}
 {% endblock %}
