@@ -46,6 +46,7 @@ function setupVenueSearch(){
     results.style.display='none';
     if(clearBtn)clearBtn.hidden=false;
     clearFormError();
+    if(input.dataset.autosubmit!==undefined&&input.form)input.form.submit();
   }
 
   function render(){
@@ -269,6 +270,124 @@ function setupLiveAvailability(){
   document.addEventListener('visibilitychange',tick);
 }
 
+/* ---------- list availability ---------- */
+function setupListCheck(){
+  const form=document.querySelector('[data-list-check]');
+  if(!form)return;
+  const cards=[...document.querySelectorAll('[data-list-restaurant]')];
+  const summary=document.querySelector('[data-list-summary]');
+  const errorBox=form.querySelector('[data-list-error]');
+  const button=form.querySelector('button[type=submit]');
+  let run=0;
+
+  function clock(hhmm){
+    const [h,m]=hhmm.split(':').map(Number);
+    return `${h%12||12}:${String(m).padStart(2,'0')} ${h<12?'AM':'PM'}`;
+  }
+  function dayLabel(iso){
+    const [y,mo,d]=iso.split('-').map(Number);
+    return new Date(y,mo-1,d).toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'});
+  }
+
+  function slotChip(card,slot,q){
+    const label=el('span','',slot.label);
+    const detail=[slot.types[0],slot.needs_card?'card needed':''].filter(Boolean).join(' · ');
+    const f=el('form');
+    f.method='post';f.action=`/restaurants/${card.dataset.listRestaurant}/book`;
+    const back=`${location.pathname}?${new URLSearchParams(q)}`;
+    Object.entries({date:q.date,time:slot.time,party:q.party,back}).forEach(([k,v])=>{
+      const i=el('input');i.type='hidden';i.name=k;i.value=v;f.append(i);
+    });
+    const b=el('button','slot-chip'+(slot.exact?' exact':''));
+    b.type='submit';b.append(label);
+    if(detail)b.append(el('small','',detail));
+    f.append(b);
+    f.addEventListener('submit',event=>{
+      const text=`Book ${card.dataset.name} on ${dayLabel(q.date)} at ${slot.label} for ${q.party}?`;
+      if(!window.confirm(text)){event.preventDefault();return;}
+      b.disabled=true;label.textContent='Booking…';
+    });
+    return f;
+  }
+
+  function show(card,data,q){
+    const box=card.querySelector('[data-result]');
+    box.textContent='';box.hidden=false;
+    card.classList.remove('is-checking','has-exact');
+    card.dataset.rank='3';
+    if(data.status!=='ok'){
+      box.append(el('div','note err',data.message||'Could not check this restaurant.'));
+      return 'error';
+    }
+    if(!data.slots.length){
+      const others=data.day_total>0?` ${data.day_total} other time${data.day_total===1?'':'s'} that day.`:'';
+      const note=el('div','note',(q.flex==='0'?`Nothing at ${clock(q.time)}.`:`Nothing near ${clock(q.time)}.`)+others+' ');
+      const link=el('a','','Watch for one');link.href='/new';
+      note.append(link);
+      box.append(note);
+      card.dataset.rank='2';
+      return 'none';
+    }
+    if(!data.exact)box.append(el('div','note',`Not at ${clock(q.time)}, but close:`));
+    const row=el('div','slot-row');
+    data.slots.forEach(slot=>row.append(slotChip(card,slot,q)));
+    box.append(row);
+    card.dataset.rank=data.exact?'0':'1';
+    card.classList.toggle('has-exact',data.exact);
+    return data.exact?'exact':'near';
+  }
+
+  async function check(){
+    const q={date:form.date.value,time:form.time.value,party:form.party.value,flex:form.flex.value};
+    errorBox.hidden=true;
+    if(!q.date||!q.time){errorBox.textContent='Choose a date and a time.';errorBox.hidden=false;return;}
+    const mine=++run;
+    history.replaceState(null,'',`${location.pathname}?${new URLSearchParams(q)}`);
+    button.disabled=true;button.textContent='Checking…';
+    summary.hidden=false;
+    const tally={exact:0,near:0,none:0,error:0};
+    let done=0;
+    const progress=()=>{summary.textContent=`Checking ${cards.length} restaurant${cards.length===1?'':'s'}… ${done}/${cards.length}`;};
+    progress();
+    cards.forEach(card=>{
+      const box=card.querySelector('[data-result]');
+      box.hidden=false;box.textContent='';box.append(el('div','note','Checking…'));
+      card.classList.add('is-checking');card.classList.remove('has-exact');
+    });
+    const queue=cards.slice();
+    async function worker(){
+      while(queue.length&&mine===run){
+        const card=queue.shift();
+        let data;
+        try{
+          const r=await fetch(`/api/restaurants/${card.dataset.listRestaurant}/availability?${new URLSearchParams(q)}`,{headers:{Accept:'application/json'}});
+          if(r.status===401){location.href='/login';return;}
+          data=r.ok?await r.json():{status:'error',message:(await r.json().catch(()=>({}))).detail||'Could not check this restaurant.'};
+        }catch(_){data={status:'error',message:'Connection problem. Try again.'};}
+        if(mine!==run)return;
+        tally[show(card,data,q)]++;
+        done++;progress();
+      }
+    }
+    await Promise.all([worker(),worker(),worker()]);
+    if(mine!==run)return;
+    const parent=cards[0].parentNode;
+    const anchor=cards[cards.length-1].nextSibling;
+    cards.slice().sort((a,b)=>a.dataset.rank-b.dataset.rank).forEach(card=>parent.insertBefore(card,anchor));
+    const when=`${clock(q.time)} on ${dayLabel(q.date)}`;
+    const parts=[];
+    if(tally.exact)parts.push(`${tally.exact} of ${cards.length} ha${tally.exact===1?'s':'ve'} a table at ${when}`);
+    else parts.push(`Nothing at ${when}`);
+    if(tally.near)parts.push(`${tally.near} ha${tally.near===1?'s':'ve'} a nearby time`);
+    if(tally.error)parts.push(`${tally.error} could not be checked`);
+    summary.textContent=parts.join(' · ');
+    button.disabled=false;button.textContent='Check again';
+  }
+
+  form.addEventListener('submit',event=>{event.preventDefault();check();});
+  if(form.date.value&&form.time.value)check();
+}
+
 /* ---------- confirmations and busy buttons ---------- */
 function setupForms(){
   document.querySelectorAll('form[data-confirm]').forEach(form=>{
@@ -285,7 +404,10 @@ function setupForms(){
   });
   // Drop one-time flash text from the address bar so a reload does not repeat it.
   if(/[?&](message|error)=/.test(location.search)&&history.replaceState){
-    history.replaceState(null,'',location.pathname+location.hash);
+    const keep=new URLSearchParams(location.search);
+    keep.delete('message');keep.delete('error');
+    const rest=keep.toString();
+    history.replaceState(null,'',location.pathname+(rest?'?'+rest:'')+location.hash);
   }
 }
 
@@ -293,6 +415,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   setupVenueSearch();
   setupWatchForm();
   setupLiveAvailability();
+  setupListCheck();
   setupForms();
 });
 })();

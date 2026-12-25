@@ -184,7 +184,7 @@ summary{font-weight:700;cursor:pointer}
   border-top:1px solid var(--line);z-index:20
 }
 .navin{
-  max-width:720px;margin:auto;display:grid;grid-template-columns:1fr 1fr 1fr;
+  max-width:720px;margin:auto;display:grid;grid-template-columns:repeat(4,1fr);
   padding:8px 14px calc(8px + env(safe-area-inset-bottom))
 }
 .nav a{text-align:center;color:#99948c;font-size:11px;font-weight:750;padding:7px}
@@ -391,3 +391,32 @@ summary{font-weight:700;cursor:pointer}
   .rule-form .mini{grid-column:1/-1;padding:11px}
 }
 .quick-times{margin-bottom:10px}
+
+/* ---------- lists ---------- */
+a.list-card{display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit;margin-bottom:10px}
+.list-chevron{font-size:24px;color:#b5b0a8}
+.list-new{display:flex;gap:10px;align-items:center}
+.list-new .input{flex:1;min-width:0}
+.list-row{margin-bottom:10px}
+.list-row .provider-tag{margin-left:6px}
+.list-check .cta{margin-top:2px}
+.list-check .grid2{grid-template-columns:1fr 1fr}
+.list-summary{margin:16px 2px 0;font-weight:800;font-size:16px}
+.list-result{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.list-result .note{color:var(--muted);font-size:14px}
+.list-result .note.err{color:#ae3d37}
+.list-result .note a{color:inherit;font-weight:700}
+.slot-row{display:flex;flex-wrap:wrap;gap:8px}
+.slot-row form{margin:0}
+.slot-chip{
+  display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:86px;min-height:46px;
+  border:1px solid #d9d5ce;background:#fff;color:var(--text);border-radius:13px;padding:7px 12px;
+  font-weight:800;font-size:15px;cursor:pointer;text-decoration:none;font-family:inherit;
+}
+.slot-chip small{font-weight:600;font-size:11px;color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.slot-chip.exact{background:var(--green-bg);border-color:#9fd3b5;color:var(--green)}
+.slot-chip.exact small{color:var(--green)}
+.slot-chip:disabled{opacity:.5}
+.list-row.has-exact{border-color:#9fd3b5}
+.list-row.is-checking .list-result{opacity:.6}
+.list-delete{display:block;margin:14px auto 0;color:#a73934}

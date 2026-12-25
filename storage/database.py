@@ -12,6 +12,8 @@ from .models import (
     Credentials,
     DinerProfile,
     Restaurant,
+    RestaurantList,
+    RestaurantListItem,
     ScheduledReservation,
     ReservationHistory,
     MonitoredReservation,
@@ -303,10 +305,81 @@ class Database:
         with self.get_session() as session:
             restaurant = session.query(Restaurant).filter_by(id=restaurant_id).first()
             if restaurant:
+                session.query(RestaurantListItem).filter_by(restaurant_id=restaurant_id).delete()
                 session.delete(restaurant)
                 session.commit()
                 return True
             return False
+
+    # ==================== Restaurant lists ====================
+
+    def get_lists(self) -> list[RestaurantList]:
+        with self.get_session() as session:
+            return session.query(RestaurantList).order_by(RestaurantList.created_at).all()
+
+    def get_list(self, list_id: int) -> Optional[RestaurantList]:
+        with self.get_session() as session:
+            return session.query(RestaurantList).filter_by(id=list_id).first()
+
+    def create_list(self, name: str) -> RestaurantList:
+        with self.get_session() as session:
+            row = RestaurantList(name=name)
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return row
+
+    def rename_list(self, list_id: int, name: str) -> None:
+        with self.get_session() as session:
+            row = session.query(RestaurantList).filter_by(id=list_id).first()
+            if row:
+                row.name = name
+                session.commit()
+
+    def delete_list(self, list_id: int) -> None:
+        """Delete a list. The restaurants themselves are kept."""
+        with self.get_session() as session:
+            session.query(RestaurantListItem).filter_by(list_id=list_id).delete()
+            session.query(RestaurantList).filter_by(id=list_id).delete()
+            session.commit()
+
+    def get_list_restaurants(self, list_id: int) -> list[Restaurant]:
+        with self.get_session() as session:
+            return (
+                session.query(Restaurant)
+                .join(RestaurantListItem, RestaurantListItem.restaurant_id == Restaurant.id)
+                .filter(RestaurantListItem.list_id == list_id)
+                .order_by(Restaurant.name)
+                .all()
+            )
+
+    def get_list_counts(self) -> dict[int, int]:
+        with self.get_session() as session:
+            counts: dict[int, int] = {}
+            for item in session.query(RestaurantListItem).all():
+                counts[item.list_id] = counts.get(item.list_id, 0) + 1
+            return counts
+
+    def add_to_list(self, list_id: int, restaurant_id: int) -> bool:
+        """Add a restaurant to a list. Returns False if it was already there."""
+        with self.get_session() as session:
+            exists = (
+                session.query(RestaurantListItem)
+                .filter_by(list_id=list_id, restaurant_id=restaurant_id)
+                .first()
+            )
+            if exists:
+                return False
+            session.add(RestaurantListItem(list_id=list_id, restaurant_id=restaurant_id))
+            session.commit()
+            return True
+
+    def remove_from_list(self, list_id: int, restaurant_id: int) -> None:
+        with self.get_session() as session:
+            session.query(RestaurantListItem).filter_by(
+                list_id=list_id, restaurant_id=restaurant_id
+            ).delete()
+            session.commit()
 
     # ==================== Scheduled Reservations ====================
 

@@ -12,6 +12,7 @@ from sqlalchemy import (
     Boolean,
     Text,
     ForeignKey,
+    UniqueConstraint,
     Enum as SQLEnum,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -125,6 +126,26 @@ class Restaurant(Base):
             f"<Restaurant {self.name} "
             f"({self.provider}:{self.provider_venue_id or self.venue_id})>"
         )
+
+
+class RestaurantList(Base):
+    """A named list of restaurants, e.g. "Short list"."""
+    __tablename__ = "restaurant_lists"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+
+
+class RestaurantListItem(Base):
+    """Membership of one restaurant in one list."""
+    __tablename__ = "restaurant_list_items"
+    __table_args__ = (UniqueConstraint("list_id", "restaurant_id", name="uq_list_restaurant"),)
+
+    id = Column(Integer, primary_key=True)
+    list_id = Column(Integer, ForeignKey("restaurant_lists.id"), nullable=False, index=True)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id"), nullable=False, index=True)
+    created_at = Column(DateTime, default=_utcnow)
 
 
 class ScheduledReservation(Base):

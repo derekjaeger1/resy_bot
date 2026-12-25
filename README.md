@@ -13,6 +13,7 @@ Pick a restaurant, a date or a range of dates, a party size and a time window. T
 - **Drop snipes (Resy)** – when a restaurant's release schedule is confirmed (published by the restaurant, or entered by you in Settings), the app also fires at the exact release moment. Schedules are never guessed.
 - **Reservation wallet** – upcoming reservations from your connected accounts plus everything the app booked, with cancel where the provider allows it.
 - **Safe booking** – a table is only reported as booked when the provider confirms it. If a booking was submitted but could not be confirmed, the watch stops and tells you, instead of trying again. Tables that need a card or deposit are never submitted; you get a link.
+- **Lists** – group restaurants into named lists (for example “Short list”), pick a date, time and party size, and see every restaurant on the list that has a table then. Tap a time to book it.
 - **Notifications** – optional push through an [ntfy](https://ntfy.sh) topic when a table is booked or needs you.
 - **Demo mode** – `SIMULATION_MODE=1` adds fake restaurants so the whole flow can be tried without touching a real provider.
 

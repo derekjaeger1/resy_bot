@@ -31,7 +31,13 @@ from config import (
     SESSION_COOKIE_NAME,
     SIMULATION_MODE,
 )
-from providers.base import ProviderError, ProviderUnavailable
+from providers.base import (
+    BookingUnverified,
+    ProviderActionRequired,
+    ProviderError,
+    ProviderUnavailable,
+    SlotUnavailable,
+)
 from providers.registry import ProviderRegistry
 from release_rules import ReleaseRule, resolve_release_rule
 from resy.client import AuthenticationError, login as resy_login, lookup_venue_by_slug
@@ -46,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 MAX_WATCH_DATES = 14
 ACCOUNT_CACHE_SECONDS = 45
+LOOKUP_CACHE_SECONDS = 60
 RESY_URL_RE = re.compile(
     r"resy\.com/cities/(?P<city>[a-z0-9-]+)/(?:venues/)?(?P<slug>[a-z0-9-]+)", re.IGNORECASE
 )
@@ -117,6 +124,7 @@ def create_app(
     providers: ProviderRegistry = daemon.providers
     account_cache: dict = {"at": 0.0, "items": [], "failed": []}
     login_failures: dict[str, list[float]] = {}
+    lookup_cache: dict[tuple, tuple[float, list]] = {}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -827,6 +835,291 @@ def create_app(
         ok, text = await asyncio.to_thread(work)
         invalidate_account_cache()
         return _redirect("/", message=text if ok else None, error=None if ok else text)
+
+    # ------------------------------------------------------------ lists
+
+    def legacy_venue_id(provider_name: str, provider_venue_id: str) -> int:
+        """Value for the legacy unique integer venue_id column."""
+        if provider_name == "resy":
+            return int(provider_venue_id)
+        digest = hashlib.sha256(f"{provider_name}:{provider_venue_id}".encode()).hexdigest()
+        return -int(digest[:12], 16)
+
+    def ensure_restaurant(provider_name, provider_venue_id, name, venue_slug=None, city_slug=None):
+        """Find or save a restaurant without creating a watch."""
+        restaurant = db.get_restaurant_by_provider(provider_name, provider_venue_id)
+        if restaurant:
+            return restaurant
+        venue_id = legacy_venue_id(provider_name, provider_venue_id)
+        existing = db.get_restaurant_by_venue_id(venue_id)
+        if existing:
+            return existing
+        return db.add_restaurant(
+            venue_id=venue_id,
+            provider=provider_name,
+            provider_venue_id=provider_venue_id,
+            provider_slug=venue_slug,
+            url_slug=venue_slug,
+            city_slug=city_slug,
+            name=name,
+            release_time=dt_time(0, 0),
+            release_verified=False,
+            release_note="Release schedule not checked yet; continuous watch only.",
+        )
+
+    def lookup_slots(restaurant, day, party_size: int, pivot: str):
+        """Availability for one restaurant and day, cached for a minute."""
+        key = (restaurant.id, day, party_size)
+        cached = lookup_cache.get(key)
+        if cached and time_module.time() - cached[0] < LOOKUP_CACHE_SECONDS:
+            return cached[1]
+        provider = providers.get(restaurant.provider)
+        if provider is None:
+            raise ProviderError("This reservation network is not supported.")
+        status = provider.status()
+        if not status.ready:
+            raise ProviderUnavailable(f"{provider.label}: {status.detail or status.summary}")
+        slots = provider.get_availability(restaurant, day, party_size, pivot_time=pivot)
+        if len(lookup_cache) > 500:
+            lookup_cache.clear()
+        lookup_cache[key] = (time_module.time(), slots)
+        return slots
+
+    @app.get("/lists", response_class=HTMLResponse)
+    async def lists_page(request: Request):
+        return render(
+            request, "lists.html", "lists", lists=db.get_lists(), counts=db.get_list_counts()
+        )
+
+    @app.post("/lists")
+    async def create_list(name: str = Form("")):
+        name = " ".join(name.split())[:60]
+        if not name:
+            return _redirect("/lists", error="Give the list a name.")
+        if any(l.name.lower() == name.lower() for l in db.get_lists()):
+            return _redirect("/lists", error=f"You already have a list called {name}.")
+        created = db.create_list(name)
+        return RedirectResponse(f"/lists/{created.id}", status_code=303)
+
+    @app.get("/lists/{list_id}", response_class=HTMLResponse)
+    async def list_detail(request: Request, list_id: int):
+        current = db.get_list(list_id)
+        if not current:
+            return _redirect("/lists", error="That list no longer exists.")
+        members = db.get_list_restaurants(list_id)
+        member_ids = {r.id for r in members}
+        today = now_local_naive().date()
+        params = request.query_params
+        cards = provider_cards()
+        return render(
+            request,
+            "list_detail.html",
+            "lists",
+            current=current,
+            members=members,
+            others=[r for r in sorted(db.get_restaurants(), key=lambda r: r.name.lower()) if r.id not in member_ids][:12],
+            provider_labels={c["name"]: c["label"] for c in cards},
+            search_providers=[c["name"] for c in cards if c["enabled"]],
+            today=today.isoformat(),
+            max_date=(today + timedelta(days=365)).isoformat(),
+            q_date=params.get("date", ""),
+            q_time=params.get("time", "19:00"),
+            q_party=params.get("party", "2"),
+            q_flex=params.get("flex", "30"),
+        )
+
+    @app.post("/lists/{list_id}/rename")
+    async def rename_list(list_id: int, name: str = Form("")):
+        name = " ".join(name.split())[:60]
+        if name and db.get_list(list_id):
+            db.rename_list(list_id, name)
+        return RedirectResponse(f"/lists/{list_id}", status_code=303)
+
+    @app.post("/lists/{list_id}/delete")
+    async def delete_list(list_id: int):
+        db.delete_list(list_id)
+        return _redirect("/lists", message="List deleted. Its restaurants are still saved.")
+
+    @app.post("/lists/{list_id}/restaurants")
+    async def add_list_restaurant(
+        list_id: int,
+        restaurant_id: str = Form(""),
+        provider: str = Form("resy"),
+        provider_venue_id: str = Form(""),
+        restaurant_name: str = Form(""),
+        venue_slug: str = Form(""),
+        city_slug: str = Form(""),
+    ):
+        back = f"/lists/{list_id}"
+        if not db.get_list(list_id):
+            return _redirect("/lists", error="That list no longer exists.")
+        if restaurant_id.strip().isdigit():
+            restaurant = db.get_restaurant(int(restaurant_id))
+        else:
+            provider_name = (provider or "resy").strip().lower()
+            provider_venue_id, restaurant_name = provider_venue_id.strip(), restaurant_name.strip()
+            if not provider_venue_id or not restaurant_name or providers.get(provider_name) is None:
+                return _redirect(back, error="Pick a restaurant from the search results.")
+            try:
+                restaurant = ensure_restaurant(
+                    provider_name, provider_venue_id, restaurant_name,
+                    venue_slug.strip() or None, city_slug.strip() or None,
+                )
+            except ValueError:
+                return _redirect(back, error="That restaurant could not be identified. Search again.")
+        if not restaurant:
+            return _redirect(back, error="That restaurant could not be found.")
+        added = db.add_to_list(list_id, restaurant.id)
+        return _redirect(back, message=f"Added {restaurant.name}." if added else f"{restaurant.name} is already on this list.")
+
+    @app.post("/lists/{list_id}/restaurants/{restaurant_id}/remove")
+    async def remove_list_restaurant(list_id: int, restaurant_id: int):
+        db.remove_from_list(list_id, restaurant_id)
+        return RedirectResponse(f"/lists/{list_id}", status_code=303)
+
+    @app.get("/api/restaurants/{restaurant_id}/availability")
+    async def restaurant_availability(
+        restaurant_id: int, date: str = "", time: str = "", party: int = 2, flex: int = 30
+    ):
+        """Tables at one restaurant near a time (the list page calls this per restaurant)."""
+        restaurant = db.get_restaurant(restaurant_id)
+        if not restaurant:
+            raise HTTPException(404, "Restaurant not found")
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d").date()
+            target = _minutes(time)
+        except ValueError:
+            raise HTTPException(400, "Choose a valid date and time.")
+        if day < now_local_naive().date():
+            raise HTTPException(400, "That date has already passed.")
+        party = max(1, min(20, party))
+        flex = max(0, min(180, flex))
+        provider = providers.get(restaurant.provider)
+
+        try:
+            slots = await asyncio.wait_for(
+                asyncio.to_thread(lookup_slots, restaurant, day, party, _hhmm(target)), timeout=90
+            )
+        except ProviderError as exc:
+            return {"status": "error", "message": str(exc), "slots": []}
+        except asyncio.TimeoutError:
+            return {"status": "error", "message": "The check timed out.", "slots": []}
+        except Exception as exc:
+            logger.warning("Availability lookup failed: %s: %s", type(exc).__name__, str(exc)[:200])
+            return {"status": "error", "message": "The check failed unexpectedly.", "slots": []}
+
+        now = now_local_naive()
+        found: dict[str, dict] = {}
+        for slot in slots:
+            when = slot.date_time
+            if when.date() != day or when <= now:
+                continue
+            minutes = when.hour * 60 + when.minute
+            if abs(minutes - target) > flex:
+                continue
+            clock = when.strftime("%H:%M")
+            entry = found.setdefault(clock, {
+                "time": clock,
+                "label": _clock_label(clock),
+                "exact": minutes == target,
+                "distance": abs(minutes - target),
+                "types": [],
+                "needs_card": False,
+                "url": provider.booking_url(restaurant, day, clock, party) if provider else None,
+            })
+            kind = slot.table_type or slot.dining_area_name
+            if kind and kind not in entry["types"]:
+                entry["types"].append(kind)
+            entry["needs_card"] = entry["needs_card"] or bool(slot.requires_payment)
+        ordered = sorted(found.values(), key=lambda s: (s["distance"], s["time"]))
+        return {
+            "status": "ok",
+            "exact": any(s["exact"] for s in ordered),
+            "slots": ordered[:10],
+            "day_total": sum(1 for s in slots if s.date_time.date() == day and s.date_time > now),
+        }
+
+    @app.post("/restaurants/{restaurant_id}/book")
+    async def book_restaurant_slot(
+        restaurant_id: int,
+        date: str = Form(""),
+        time: str = Form(""),
+        party: int = Form(2),
+        back: str = Form("/lists"),
+    ):
+        """Book one specific table the user tapped on a list's results."""
+        back = back if back.startswith("/lists") else "/lists"
+        joiner = "&" if "?" in back else "?"
+
+        def fail(text: str) -> RedirectResponse:
+            return RedirectResponse(f"{back}{joiner}error={quote_plus(text)}", status_code=303)
+
+        restaurant = db.get_restaurant(restaurant_id)
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d").date()
+            _minutes(time)
+        except ValueError:
+            return fail("Choose a valid date and time.")
+        provider = providers.get(restaurant.provider) if restaurant else None
+        if not restaurant or provider is None:
+            return fail("That restaurant could not be found.")
+        party = max(1, min(20, party))
+
+        def work() -> tuple[bool, str]:
+            status = provider.status()
+            if not status.ready:
+                return False, f"{provider.label}: {status.detail or status.summary}"
+            try:
+                slots = provider.get_availability(restaurant, day, party, pivot_time=time)
+            except ProviderError as exc:
+                return False, str(exc)
+            options = [
+                s for s in slots
+                if s.date_time.date() == day and s.date_time.strftime("%H:%M") == time
+                and s.date_time > now_local_naive()
+            ]
+            if not options:
+                return False, f"{_clock_label(time)} at {restaurant.name} was just taken."
+            last = "That table was just taken."
+            for slot in options[:3]:
+                try:
+                    result = provider.book(restaurant, slot, daemon._diner())
+                except SlotUnavailable as exc:
+                    last = str(exc)
+                    continue
+                except ProviderActionRequired as exc:
+                    return False, f"{restaurant.name} at {_clock_label(time)} needs you to finish: {exc}"
+                except BookingUnverified as exc:
+                    db.add_history(
+                        restaurant_name=restaurant.name, venue_id=restaurant.venue_id, target_date=day,
+                        party_size=party, success=False, booked_time=time, provider=provider.name,
+                        error_message=str(exc), manage_reservation_url=getattr(exc, "action_url", None),
+                    )
+                    return False, f"The booking was sent but not confirmed. {exc}"
+                except ProviderError as exc:
+                    return False, f"Booking failed: {exc}"
+                confirmation = result.confirmation_number or ""
+                db.add_history(
+                    restaurant_name=restaurant.name, venue_id=restaurant.venue_id, target_date=day,
+                    party_size=party, success=True, booked_time=time,
+                    resy_token=confirmation if provider.name == "resy" else None,
+                    provider=provider.name, provider_confirmation=confirmation or None,
+                    manage_reservation_url=result.manage_reservation_url,
+                )
+                notifications.send(
+                    db, f"Booked: {restaurant.name}",
+                    f"{day.strftime('%a %b %d')} at {_clock_label(time)} for {party}.",
+                    url=result.manage_reservation_url,
+                )
+                return True, f"Booked! {restaurant.name}, {day.strftime('%a, %b %-d')} at {_clock_label(time)} for {party}."
+            return False, last
+
+        ok, text = await asyncio.to_thread(work)
+        lookup_cache.pop((restaurant.id, day, party), None)
+        if ok:
+            invalidate_account_cache()
+            return _redirect("/", message=text)
+        return fail(text)
 
     # ------------------------------------------------------------ activity
 

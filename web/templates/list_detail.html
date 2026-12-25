@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}{{ current.name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <a class="subtle link" href="/lists">‹ All lists</a>
+  <h1>{{ current.name }}</h1>
+  <p>{{ members|length }} restaurant{{ '' if members|length == 1 else 's' }}</p>
+</div>
+
+{% if members %}
+<form class="booking-card list-check" data-list-check autocomplete="off">
+  <div class="grid2">
+    <div class="field">
+      <label class="label" for="lc-date">Date</label>
+      <input class="input" id="lc-date" type="date" name="date" min="{{ today }}" max="{{ max_date }}" value="{{ q_date }}" required>
+    </div>
+    <div class="field">
+      <label class="label" for="lc-time">Time</label>
+      <input class="input" id="lc-time" type="time" name="time" step="900" value="{{ q_time }}" required>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="field">
+      <label class="label" for="lc-party">Guests</label>
+      <select class="select" id="lc-party" name="party">
+        {% for n in range(1, 13) %}<option value="{{ n }}" {% if q_party == n|string %}selected{% endif %}>{{ n }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label class="label" for="lc-flex">Also show</label>
+      <select class="select" id="lc-flex" name="flex">
+        {% for value, text in [('0','That exact time only'),('30','Within 30 minutes'),('60','Within 1 hour'),('120','Within 2 hours')] %}
+        <option value="{{ value }}" {% if q_flex == value %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="form-error" data-list-error role="alert" hidden></div>
+  <button class="cta" type="submit">Check availability</button>
+</form>
+
+<div class="list-summary" data-list-summary aria-live="polite" hidden></div>
+{% endif %}
+
+<div class="section-title"><h2>Restaurants</h2></div>
+{% for r in members %}
+<article class="card list-row" data-list-restaurant="{{ r.id }}" data-name="{{ r.name }}">
+  <div class="row">
+    <div class="grow">
+      <strong>{{ r.name }}</strong>
+      <span class="provider-tag">{{ provider_labels.get(r.provider, r.provider) }}</span>
+    </div>
+    <form method="post" action="/lists/{{ current.id }}/restaurants/{{ r.id }}/remove" data-confirm="Remove {{ r.name }} from {{ current.name }}?">
+      <button class="text-button" type="submit">Remove</button>
+    </form>
+  </div>
+  <div class="list-result" data-result hidden></div>
+</article>
+{% else %}
+<div class="empty-state">
+  <div class="empty-icon">＋</div>
+  <h3>This list is empty</h3>
+  <p>Search below to add the first restaurant.</p>
+</div>
+{% endfor %}
+
+<div class="section-title"><h2>Add a restaurant</h2></div>
+<form class="card" method="post" action="/lists/{{ current.id }}/restaurants" autocomplete="off">
+  <div class="search-wrap">
+    <span class="search-icon" aria-hidden="true">⌕</span>
+    <input class="input restaurant-input" id="venue-search" data-venue-search data-autosubmit
+           data-providers="{{ search_providers|join(',') }}"
+           type="search" inputmode="search" enterkeyhint="search"
+           placeholder="Name, or paste a Resy / OpenTable link"
+           aria-label="Search restaurants" aria-controls="venue-results" aria-autocomplete="list">
+  </div>
+  <input id="venue-provider" type="hidden" name="provider" value="resy">
+  <input id="provider-venue-id" type="hidden" name="provider_venue_id">
+  <input id="restaurant-name" type="hidden" name="restaurant_name">
+  <input id="venue-slug" type="hidden" name="venue_slug">
+  <input id="city-slug" type="hidden" name="city_slug">
+  <div id="venue-results" class="search-results" role="listbox"></div>
+  <div id="venue-picked" class="picked" aria-live="polite"></div>
+</form>
+{% if others %}
+<div class="saved-row" aria-label="Saved restaurants">
+  {% for r in others %}
+  <form method="post" action="/lists/{{ current.id }}/restaurants">
+    <input type="hidden" name="restaurant_id" value="{{ r.id }}">
+    <button class="saved-pill" type="submit">＋ {{ r.name }}</button>
+  </form>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div class="section-title"><h2>List settings</h2></div>
+<form class="card list-new" method="post" action="/lists/{{ current.id }}/rename">
+  <input class="input" name="name" maxlength="60" value="{{ current.name }}" aria-label="List name" required>
+  <button class="cta compact secondary" type="submit">Rename</button>
+</form>
+<form method="post" action="/lists/{{ current.id }}/delete" data-confirm="Delete the list {{ current.name }}? The restaurants stay saved.">
+  <button class="text-button list-delete" type="submit">Delete this list</button>
+</form>
+{% endblock %}
