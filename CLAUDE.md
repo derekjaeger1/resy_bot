@@ -16,7 +16,7 @@ pip install -r requirements.txt
 python main.py
 
 # Run tests
-python test_booking.py --dry-run
+python -m pytest tests -q
 ```
 
 ## IMPORTANT: Running Python Commands
@@ -35,102 +35,22 @@ poetry run python ...  # No poetry in this project
 
 ## Project Structure
 
-```
-resy_bot/
-├── main.py              # Entry point (web server, daemon, CLI)
-├── config.py            # Configuration constants
-├── test_booking.py      # Test script for booking flow
-├── requirements.txt     # Python dependencies
-│
-├── resy/                # Resy API client
-│   ├── client.py        # HTTP client with find/book methods
-│   └── models.py        # Pydantic models (Slot, TimePreference, etc.)
-│
-├── scheduler/           # Background job scheduling
-│   ├── daemon.py        # APScheduler-based daemon
-│   └── sniper.py        # Sniping logic (warmup, poll, book)
-│
-├── storage/             # SQLite database layer
-│   ├── database.py      # Database operations
-│   └── models.py        # SQLAlchemy models
-│
-├── web/                 # FastAPI web interface
-│   ├── app.py           # Routes and API endpoints
-│   └── templates/       # Jinja2 HTML templates (Tailwind CSS)
-│
-├── tui/                 # Legacy Textual TUI (unused)
-│
-├── data/                # Runtime data (created automatically)
-│   └── resy_bot.db      # SQLite database
-│
-└── venv/                # Python virtual environment
-```
+See README.md ("How it is built"). Key points:
 
-## Key Configuration (config.py)
+- All provider access goes through `providers/base.py::ReservationProvider`
+  (Resy, OpenTable, and the offline Demo provider enabled by `SIMULATION_MODE=1`).
+- `scheduler/daemon.py` is the single watcher path for every provider; a per-watch
+  lock plus a status re-read prevents double booking.
+- `scheduler/sniper.py` is the Resy-only drop sniper (verified release rules only).
+- The OpenTable browser transport must never gain stealth / anti-bot bypass code.
+  On a refusal or challenge it pauses with a cooldown and reports it.
+- Resy wire calls in `resy/client.py` (find/details/book) are known to work; do not
+  change their request shapes without a live check.
 
-- `SNIPE_EARLY_WAKE_SECONDS = 5` - Wake up early to warm connections
-- `PRE_POLL_SECONDS = 3` - Start polling BEFORE release (accounts for network latency)
-- `POLL_INTERVAL_SECONDS = 0.1` - Aggressive 100ms polling
-- `SNIPE_WINDOW_SECONDS = 10` - How long to retry after release
-- `RESY_API_KEY` - Public Resy API key (same for all users)
-
-## Sniping Strategy
-
-1. Daemon wakes up 5 seconds before release time
-2. Warms up HTTP connection pool
-3. Starts polling 3 seconds BEFORE release (request in-flight when slots drop)
-4. Polls aggressively every 100ms for 13 seconds total (-3s to +10s from release)
-5. Uses fuzzy time matching (configurable ±window)
-6. Immediately retries on booking failure (no delay)
-7. All API calls logged to `snipe_logs` table for debugging
-
-## API Flow
-
-1. **Find** (`GET /4/find`) - Get available slots
-2. **Details** (`POST /3/details`) - Get booking token for slot
-   - Requires `Content-Type: application/json`
-   - Use `config.token` (rgs://...) as config_id, not numeric ID
-   - Returns 201 on success
-3. **Book** (`POST /3/book`) - Complete the reservation
-   - Requires `Content-Type: application/x-www-form-urlencoded` (form data)
-   - Returns 201 on success
-   - Returns 412 if user already has a reservation at this restaurant/date
-
-## Database Models
-
-- `credentials` - Resy API credentials (api_key, auth_token, payment_method_id)
-- `restaurants` - Saved venues with release schedules
-- `scheduled_reservations` - Pending/completed snipe jobs
-- `reservation_history` - Historical snipe results
-- `monitored_reservations` - Cancellation monitors (poll for openings on released dates)
-- `snipe_logs` - Detailed API debugging logs (log_type, message, elapsed_ms, details)
-
-## Running Commands
+## Tests
 
 ```bash
-# Web UI (default)
-python main.py
-
-# Test credentials
-python main.py --test
-
-# Headless daemon mode
-python main.py --daemon
-
-# Test booking flow
-python test_booking.py --dry-run    # Find slots only
-python test_booking.py --book       # Actually book
+./venv/bin/python -m pytest tests -q    # no real provider is contacted
 ```
 
-## Web UI Routes
-
-- `/` - Dashboard (upcoming snipes, recent activity, daemon control)
-- `/restaurants` - Manage saved restaurants
-- `/reservations` - Schedule and view snipes (duplicate, edit, cancel)
-- `/monitors` - Cancellation monitors (poll for last-minute openings)
-- `/availability` - Check current availability across restaurants
-- `/settings` - Configure Resy credentials (login or manual tokens)
-- `/logs` - Debug snipe API logs (view requests/responses/errors)
-- `/my-reservations` - View and cancel Resy reservations on your account
-- `/api/status` - JSON status endpoint
-- `/api/search` - Venue search API
+Run the app offline: `APP_PASSWORD=x COOKIE_SECURE=false SIMULATION_MODE=1 ./venv/bin/python main.py`

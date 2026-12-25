@@ -2,7 +2,7 @@
 
 from datetime import date, time, datetime
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ResyCredentials(BaseModel):
@@ -22,8 +22,7 @@ class Slot(BaseModel):
     table_type: Optional[str] = None
     venue_id: int
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class ReservationDetails(BaseModel):

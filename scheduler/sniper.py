@@ -6,7 +6,15 @@ from datetime import datetime, timedelta
 from typing import Optional
 import logging
 
-from resy.client import ResyClient, ResyClientError, BookingError
+from app_time import now_local_naive
+from resy.client import (
+    AuthenticationError,
+    BookingError,
+    ExistingReservationConflict,
+    ResyClient,
+    ResyClientError,
+    ResyProtectionTriggered,
+)
 from resy.models import ResyCredentials, TimePreference, Slot
 from storage.database import Database
 from storage.models import ScheduledReservation, ReservationStatus, SnipeLogType
@@ -24,7 +32,10 @@ class SnipeResult:
         message: str,
         booked_time: Optional[str] = None,
         resy_token: Optional[str] = None,
+        fatal: bool = False,
     ):
+        # fatal: retrying other tables cannot help (conflict, unverified, stop signal)
+        self.fatal = fatal
         self.success = success
         self.message = message
         self.booked_time = booked_time
@@ -137,7 +148,14 @@ class ReservationSniper:
         )
 
         # Create client
-        with ResyClient(self.credentials) as client:
+        # Sniper profile: short poll interval, no availability cache, and no
+        # long cooldown on a 5xx (Resy often hiccups right at release time).
+        with ResyClient(
+            self.credentials,
+            min_interval=POLL_INTERVAL_SECONDS,
+            find_cache_seconds=0,
+            cooldown_on_server_error=False,
+        ) as client:
             # WARM UP: Test credentials and establish connection pool
             logger.info("Warming up connection...")
             self._log(SnipeLogType.API_CALL, "Testing credentials (warmup)")
@@ -152,7 +170,7 @@ class ReservationSniper:
             # Calculate when to start polling (PRE_POLL_SECONDS before release)
             release_time = reservation.snipe_at
             poll_start_time = release_time - timedelta(seconds=PRE_POLL_SECONDS)
-            now = datetime.now()
+            now = now_local_naive()
 
             if now < poll_start_time:
                 wait_seconds = (poll_start_time - now).total_seconds()
@@ -162,8 +180,8 @@ class ReservationSniper:
                         f"({PRE_POLL_SECONDS}s before release at {release_time})"
                     )
                     # Sleep in small increments so we don't overshoot
-                    while datetime.now() < poll_start_time:
-                        remaining = (poll_start_time - datetime.now()).total_seconds()
+                    while now_local_naive() < poll_start_time:
+                        remaining = (poll_start_time - now_local_naive()).total_seconds()
                         if remaining > 1:
                             time_module.sleep(0.5)
                         elif remaining > 0:
@@ -202,22 +220,24 @@ class ReservationSniper:
                         date=target_date,
                     )
 
-                    # Filter to matching slots that we haven't tried yet
+                    # Best untried slot: earliest-listed preference first,
+                    # then closest to the preferred time.
                     slot = None
+                    best_score = None
                     for s in all_slots:
-                        # Skip slots we already tried and failed
                         if s.token in failed_tokens:
                             continue
-                        # Check if it matches preferences
                         if not preferred_times:
                             slot = s
                             break
-                        for pref in preferred_times:
-                            if pref.matches(s):
+                        for pref_index, pref in enumerate(preferred_times):
+                            if not pref.matches(s):
+                                continue
+                            diff = pref.time_difference_minutes(s)
+                            score = (pref_index, diff if diff is not None else 9999)
+                            if best_score is None or score < best_score:
+                                best_score = score
                                 slot = s
-                                break
-                        if slot:
-                            break
 
                     # Safety: never fall back to an out-of-window slot.
                     # If no requested time matches, keep polling until the
@@ -251,6 +271,11 @@ class ReservationSniper:
                             self._record_result(reservation, result, restaurant)
                             return result
 
+                        if result.fatal:
+                            self._log(SnipeLogType.FAILURE, result.message)
+                            self._record_result(reservation, result, restaurant)
+                            return result
+
                         # Booking failed - mark this token as failed and try a different slot
                         failed_tokens.add(slot.token)
                         last_error = result.message
@@ -270,6 +295,14 @@ class ReservationSniper:
                                 f"No slots found (attempt {attempts})",
                             )
 
+                except (ResyProtectionTriggered, AuthenticationError) as e:
+                    # Resy told us to stop (rate limit) or the login expired.
+                    # Hammering on cannot succeed, so end the attempt cleanly.
+                    message = f"Stopped: {e}"
+                    self._log(SnipeLogType.FAILURE, message)
+                    result = SnipeResult(False, message)
+                    self._record_result(reservation, result, restaurant)
+                    return result
                 except ResyClientError as e:
                     last_error = str(e)
                     logger.warning(f"API error: {e}")
@@ -278,12 +311,6 @@ class ReservationSniper:
                         f"API error during polling",
                         json.dumps({"error": str(e), "attempt": attempts}),
                     )
-                    # Back off on rate limit errors
-                    if "429" in str(e) or "Rate Limit" in str(e):
-                        logger.info("Rate limited, backing off 500ms")
-                        time_module.sleep(0.5)
-                        continue
-
                 # Small delay before retrying (only when no slots found)
                 time_module.sleep(POLL_INTERVAL_SECONDS)
 
@@ -329,7 +356,15 @@ class ReservationSniper:
             self._log(SnipeLogType.API_CALL, "Booking reservation")
             response = client.book_reservation(details)
 
-            resy_token = response.get("resy_token", "")
+            resy_token = str(response.get("resy_token") or "")
+            if not resy_token and not response.get("reservation_id"):
+                self._log(SnipeLogType.API_ERROR, "Booking returned no confirmation reference")
+                return SnipeResult(
+                    False,
+                    "Resy accepted the booking request but returned no confirmation. "
+                    "Check your Resy account before retrying.",
+                    fatal=True,
+                )
             message = f"Successfully booked {slot.time_slot} at {restaurant.name}"
             logger.info(message)
             self._log(
@@ -345,6 +380,12 @@ class ReservationSniper:
                 resy_token=resy_token,
             )
 
+        except ExistingReservationConflict as e:
+            self._log(SnipeLogType.API_ERROR, f"Conflict: {e}")
+            return SnipeResult(False, str(e), fatal=True)
+        except (ResyProtectionTriggered, AuthenticationError) as e:
+            self._log(SnipeLogType.API_ERROR, f"Stopped: {e}")
+            return SnipeResult(False, f"Stopped: {e}", fatal=True)
         except BookingError as e:
             self._log(SnipeLogType.API_ERROR, f"BookingError: {e}")
             return SnipeResult(False, f"Booking failed: {e}")
@@ -383,6 +424,8 @@ class ReservationSniper:
                 booked_time=result.booked_time,
                 resy_token=result.resy_token,
                 error_message=None if result.success else result.message,
+                provider="resy",
+                provider_confirmation=result.resy_token if result.success else None,
             )
 
 

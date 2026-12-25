@@ -1,6 +1,6 @@
 """SQLAlchemy models for database tables."""
 
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timezone
 from typing import Optional
 from sqlalchemy import (
     Column,
@@ -12,10 +12,16 @@ from sqlalchemy import (
     Boolean,
     Text,
     ForeignKey,
+    UniqueConstraint,
     Enum as SQLEnum,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
 import enum
+
+
+def _utcnow() -> datetime:
+    """Naive UTC timestamp for created/updated bookkeeping columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -47,8 +53,17 @@ class Credentials(Base):
     auth_token = Column(String(500), nullable=False)
     payment_method_id = Column(Integer, nullable=True)
     email = Column(String(255), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class AppSetting(Base):
+    """Small key/value store for switches the user flips in Settings."""
+    __tablename__ = "app_settings"
+
+    key = Column(String(100), primary_key=True)
+    value = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class DinerProfile(Base):
@@ -60,8 +75,8 @@ class DinerProfile(Base):
     last_name = Column(String(100), nullable=False)
     email = Column(String(255), nullable=False)
     phone = Column(String(50), nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class Restaurant(Base):
@@ -94,9 +109,10 @@ class Restaurant(Base):
     release_source = Column(String(500), nullable=True)
     release_note = Column(Text, nullable=True)
     url_slug = Column(String(255), nullable=True)
+    city_slug = Column(String(100), nullable=True)  # e.g. "new-york-ny"
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     # Relationships
     scheduled_reservations = relationship(
@@ -112,6 +128,26 @@ class Restaurant(Base):
         )
 
 
+class RestaurantList(Base):
+    """A named list of restaurants, e.g. "Short list"."""
+    __tablename__ = "restaurant_lists"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+
+
+class RestaurantListItem(Base):
+    """Membership of one restaurant in one list."""
+    __tablename__ = "restaurant_list_items"
+    __table_args__ = (UniqueConstraint("list_id", "restaurant_id", name="uq_list_restaurant"),)
+
+    id = Column(Integer, primary_key=True)
+    list_id = Column(Integer, ForeignKey("restaurant_lists.id"), nullable=False, index=True)
+    restaurant_id = Column(Integer, ForeignKey("restaurants.id"), nullable=False, index=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+
 class ScheduledReservation(Base):
     """A scheduled reservation attempt."""
     __tablename__ = "scheduled_reservations"
@@ -123,6 +159,9 @@ class ScheduledReservation(Base):
 
     # Preferred times as JSON string (list of TimePreference)
     preferred_times = Column(Text, nullable=True)  # JSON: [{"time": "19:00", "table_type": "Dining Room"}]
+
+    # The watch this drop attempt belongs to (None for legacy rows).
+    watch_group_id = Column(String(64), nullable=True, index=True)
 
     # Scheduling
     snipe_at = Column(DateTime, nullable=False)  # When to attempt the snipe
@@ -137,8 +176,8 @@ class ScheduledReservation(Base):
     booked_time = Column(String(50), nullable=True)  # The time slot that was booked
     resy_token = Column(String(255), nullable=True)  # Confirmation token from Resy
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     # Relationships
     restaurant = relationship("Restaurant", back_populates="scheduled_reservations")
@@ -166,7 +205,7 @@ class ReservationHistory(Base):
     error_message = Column(Text, nullable=True)
     cancelled_at = Column(DateTime, nullable=True)
     cancellation_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     def __repr__(self) -> str:
         status = "SUCCESS" if self.success else "FAILED"
@@ -216,9 +255,11 @@ class MonitoredReservation(Base):
     booked_time = Column(String(50), nullable=True)
     resy_token = Column(String(255), nullable=True)
     booked_at = Column(DateTime, nullable=True)
+    # Why the watch stopped or what it is waiting on, shown on the dashboard.
+    status_note = Column(Text, nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     # Relationships
     restaurant = relationship("Restaurant")
@@ -254,7 +295,7 @@ class SnipeLog(Base):
     details = Column(Text, nullable=True)  # JSON string with extra data
 
     # Timing
-    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
+    timestamp = Column(DateTime, default=_utcnow, nullable=False)
     elapsed_ms = Column(Integer, nullable=True)  # Milliseconds since snipe started
 
     def __repr__(self) -> str:

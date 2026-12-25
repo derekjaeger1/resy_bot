@@ -1,66 +1,130 @@
 {% extends "base.html" %}
 {% block title %}Settings{% endblock %}
 {% block content %}
-<div class="section-title" style="margin-top:0"><h2 style="font-size:26px">Settings</h2></div>
+<div class="page-head"><h1>Settings</h1></div>
+
+{% set resy = providers.get('resy') %}
+{% set ot = providers.get('opentable') %}
 
 <div class="card settings-group">
-  <div class="row"><div class="grow"><div class="title">Watcher</div><div class="meta">Always on · {{ timezone }}</div></div><span class="status {{ 'booked' if daemon_running else 'failed' }}">{{ 'RUNNING' if daemon_running else 'OFFLINE' }}</span></div>
+  <div class="row"><div class="grow"><div class="title">Watcher</div><div class="meta">Checks your watches around the clock · {{ timezone }}</div></div><span class="status {{ 'booked' if daemon_running else 'failed' }}">{{ 'RUNNING' if daemon_running else 'OFFLINE' }}</span></div>
   <div class="divider"></div>
-  <div class="row"><div class="grow"><div class="title">Persistent storage</div><div class="meta">{{ data_dir }}</div></div><span class="status {{ 'booked' if has_volume else 'failed' }}">{{ 'ON' if has_volume else 'MISSING' }}</span></div>
+  <div class="row"><div class="grow"><div class="title">Storage</div><div class="meta">{{ data_dir }}</div></div><span class="status {{ 'booked' if has_volume else '' }}">{{ 'PERSISTENT' if has_volume else 'LOCAL' }}</span></div>
+  <div class="divider"></div>
+  <a class="row link-row" href="/activity"><div class="grow"><div class="title">Activity</div><div class="meta">Booking history and drop snipe logs</div></div><span class="chev">›</span></a>
 </div>
 
-<div class="card settings-group">
-  <div class="title">Resy account</div>
+{% if resy %}
+<div class="card settings-group" id="provider-resy">
+  <div class="row">
+    <div class="grow"><div class="title">Resy</div><div class="meta">{{ resy.detail or ('Connected as ' ~ (credentials.email or 'Resy user') if credentials else 'Not connected') }}</div></div>
+    <span class="status {{ 'booked' if resy.ready else 'armed' }}">{{ resy.summary|upper }}</span>
+  </div>
   {% if credentials %}
-    <div class="meta" style="margin-top:5px">Connected as {{ credentials.email or 'Resy user' }}</div>
+    {% if resy.ready %}<div class="meta" style="margin-top:8px">Connected as {{ credentials.email or 'Resy user' }}</div>{% endif %}
     <div class="mini-actions">
       <form method="post" action="/settings/resy-test"><button class="mini" type="submit">Test connection</button></form>
-      <form method="post" action="/settings/resy-logout"><button class="mini" type="submit">Disconnect</button></form>
+      <form method="post" action="/settings/providers/resy/toggle">
+        <input type="hidden" name="enabled" value="{{ '0' if resy.enabled else '1' }}">
+        <button class="mini" type="submit">{{ 'Pause Resy' if resy.enabled else 'Resume Resy' }}</button>
+      </form>
+      <form method="post" action="/settings/resy-logout" data-confirm="Disconnect Resy? Resy watches stop checking until you reconnect."><button class="mini danger" type="submit">Disconnect</button></form>
     </div>
   {% else %}
-    <p class="meta">Log in once. Your password is sent to Resy for authentication and is not stored.</p>
-    <form method="post" action="/settings/resy-login">
-      <div class="field"><label class="label">Email</label><input class="input" type="email" name="email" autocomplete="username" required></div>
-      <div class="field"><label class="label">Password</label><input class="input" type="password" name="password" autocomplete="current-password" required></div>
+    <p class="meta">Log in once. Your password goes straight to Resy and is not stored; only the session token is kept.</p>
+    <form method="post" action="/settings/resy-login" data-busy-label="Connecting…">
+      <div class="field"><label class="label" for="resy-email">Email</label><input class="input" id="resy-email" type="email" name="email" autocomplete="username" required></div>
+      <div class="field"><label class="label" for="resy-password">Password</label><input class="input" id="resy-password" type="password" name="password" autocomplete="current-password" required></div>
       <button class="cta" type="submit">Connect Resy</button>
     </form>
   {% endif %}
+  <p class="fine-print">Resy does not permit automated booking and has warned accounts that use it. Pausing here stops every Resy request from this app.</p>
 </div>
+{% endif %}
 
-<div class="card settings-group">
+{% if ot %}
+<div class="card settings-group" id="provider-opentable">
+  <div class="row">
+    <div class="grow"><div class="title">OpenTable</div><div class="meta">{{ ot.detail or ('Uses the official OpenTable API.' if ot.uses_official_api else 'Books through OpenTable guest checkout with your diner details.') }}</div></div>
+    <span class="status {{ 'booked' if ot.ready else ('failed' if ot.minutes_left else 'armed') }}">{{ ot.summary|upper }}</span>
+  </div>
+  {% if ot.minutes_left %}
+    <div class="meta" style="margin-top:8px">Paused for about {{ ot.minutes_left }} more minute{{ '' if ot.minutes_left==1 else 's' }}. OpenTable watches stay saved and resume automatically.</div>
+  {% endif %}
+  <div class="mini-actions">
+    {% if not ot.uses_official_api %}
+    <form method="post" action="/settings/diagnostics" data-busy-label="Testing…"><button class="mini" type="submit">Test OpenTable access</button></form>
+    {% endif %}
+    {% if ot.minutes_left %}
+    <form method="post" action="/settings/providers/opentable/resume"><button class="mini" type="submit">Try again now</button></form>
+    {% endif %}
+    <form method="post" action="/settings/providers/opentable/toggle">
+      <input type="hidden" name="enabled" value="{{ '0' if ot.enabled else '1' }}">
+      <button class="mini" type="submit">{{ 'Turn off OpenTable' if ot.enabled else 'Turn on OpenTable' }}</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<div class="card settings-group" id="diner">
   <div class="title">Diner details</div>
-  <p class="meta">Used for automatic checkout on providers that support guest booking, including OpenTable.</p>
+  <p class="meta">The name, email and phone used when a table is booked through guest checkout (OpenTable).</p>
   <form method="post" action="/settings/diner-profile">
-    <div class="booking-controls">
-      <div class="field"><label class="label">First name</label><input class="input" name="first_name" value="{{ diner_profile.first_name if diner_profile else '' }}" autocomplete="given-name" required></div>
-      <div class="field"><label class="label">Last name</label><input class="input" name="last_name" value="{{ diner_profile.last_name if diner_profile else '' }}" autocomplete="family-name" required></div>
+    <div class="booking-controls even">
+      <div class="field"><label class="label" for="first-name">First name</label><input class="input" id="first-name" name="first_name" value="{{ diner_profile.first_name if diner_profile else '' }}" autocomplete="given-name" required></div>
+      <div class="field"><label class="label" for="last-name">Last name</label><input class="input" id="last-name" name="last_name" value="{{ diner_profile.last_name if diner_profile else '' }}" autocomplete="family-name" required></div>
     </div>
-    <div class="field"><label class="label">Email</label><input class="input" type="email" name="email" value="{{ diner_profile.email if diner_profile else (credentials.email if credentials else '') }}" autocomplete="email" required></div>
-    <div class="field"><label class="label">Phone</label><input class="input" type="tel" name="phone" value="{{ diner_profile.phone if diner_profile else '' }}" placeholder="+1 212 555 1234" autocomplete="tel" required></div>
-    <button class="cta" type="submit">{{ 'Update diner details' if diner_profile else 'Save diner details' }}</button>
+    <div class="field"><label class="label" for="diner-email">Email</label><input class="input" id="diner-email" type="email" name="email" value="{{ diner_profile.email if diner_profile else (credentials.email if credentials else '') }}" autocomplete="email" required></div>
+    <div class="field"><label class="label" for="diner-phone">Mobile phone</label><input class="input" id="diner-phone" type="tel" name="phone" value="{{ diner_profile.phone if diner_profile else '' }}" placeholder="212 555 1234" autocomplete="tel" required></div>
+    <button class="cta secondary" type="submit">{{ 'Update diner details' if diner_profile else 'Save diner details' }}</button>
   </form>
 </div>
 
-<div class="section-title"><h2>Release intelligence</h2></div>
+<div class="card settings-group" id="notifications">
+  <div class="title">Notifications</div>
+  <p class="meta">Get a push when a table is booked, or when one is open but needs you (for example a card). Install the free ntfy app, subscribe to a private topic name, and paste its address here.</p>
+  <form method="post" action="/settings/notifications">
+    <div class="field"><label class="label" for="notify-url">ntfy topic address</label><input class="input" id="notify-url" type="url" name="url" value="{{ notify_url }}" placeholder="https://ntfy.sh/your-private-topic" inputmode="url" autocapitalize="off"></div>
+    <button class="cta secondary" type="submit">{{ 'Save and send test' if not notify_url else 'Update and send test' }}</button>
+  </form>
+</div>
+
+<div class="section-title"><h2>Release schedules</h2></div>
+<p class="meta section-note">A drop snipe fires at the exact moment a restaurant releases tables. It is only armed when the schedule is confirmed, never guessed.</p>
 {% if restaurants %}
   {% for r in restaurants %}
-  <div class="card settings-group">
-    <div class="row">
+  <details class="rule-card">
+    <summary>
       <div class="grow">
         <div class="title">{{ r.name }}</div>
-        {% if r.release_verified %}
-          <div class="meta">Verified: {{ r.days_in_advance }} days ahead at {{ r.release_time.strftime('%-I:%M %p') }} ET</div>
-        {% else %}
-          <div class="meta">{{ r.release_note or 'Exact release time is not verified. Continuous watch only.' }}</div>
-        {% endif %}
-        {% if r.release_source %}<div class="meta" style="margin-top:6px">Source saved automatically</div>{% endif %}
+        <div class="meta">
+          {% if r.release_verified %}{{ r.days_in_advance }} days ahead at {{ r.release_time.strftime('%-I:%M %p') }}{% if r.release_source == manual_source %} · set by you{% endif %}
+          {% else %}Watch only{% endif %}
+        </div>
       </div>
-      <span class="status {{ 'booked' if r.release_verified else '' }}">{{ 'VERIFIED' if r.release_verified else 'WATCH ONLY' }}</span>
+      <span class="status {{ 'booked' if r.release_verified else '' }}">{{ 'DROP SNIPE' if r.release_verified else 'WATCH ONLY' }}</span>
+    </summary>
+    <div class="rule-body">
+      {% if r.release_note %}<p class="meta">{{ r.release_note }}</p>{% endif %}
+      {% if r.release_source and r.release_source.startswith('http') %}<p class="meta"><a class="link" href="{{ r.release_source }}" target="_blank" rel="noopener">Source</a></p>{% endif %}
+      {% if (r.provider or 'resy') == 'resy' %}
+      <form method="post" action="/restaurants/{{ r.id }}/rule" class="rule-form">
+        <label class="control-box"><span>Days ahead</span><input type="number" name="release_days" min="0" max="365" value="{{ r.days_in_advance if r.release_verified else '' }}" required></label>
+        <label class="control-box"><span>Release time</span><input type="time" name="release_time" value="{{ r.release_time.strftime('%H:%M') if r.release_verified else '' }}" required></label>
+        <button class="mini" type="submit">Save schedule</button>
+      </form>
+      {% else %}
+      <p class="meta">Drop snipes are available for Resy restaurants. This one is watched continuously.</p>
+      {% endif %}
+      <div class="mini-actions">
+        {% if r.release_verified %}<form method="post" action="/restaurants/{{ r.id }}/rule/clear"><button class="mini" type="submit">Clear schedule</button></form>{% endif %}
+        <form method="post" action="/restaurants/{{ r.id }}/delete" data-confirm="Remove {{ r.name }} from your saved restaurants?"><button class="mini danger" type="submit">Remove restaurant</button></form>
+      </div>
     </div>
-  </div>
+  </details>
   {% endfor %}
 {% else %}
-  <div class="card empty">Restaurant release rules will be researched automatically as you add watches.</div>
+  <div class="card empty">Restaurants appear here once you watch them.</div>
 {% endif %}
 
 <form method="post" action="/logout"><button class="cta secondary" type="submit">Lock app</button></form>

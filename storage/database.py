@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .models import (
     Base,
+    AppSetting,
     Credentials,
     DinerProfile,
     Restaurant,
+    RestaurantList,
+    RestaurantListItem,
     ScheduledReservation,
     ReservationHistory,
     MonitoredReservation,
@@ -20,6 +23,7 @@ from .models import (
     MonitorStatus,
     SnipeLogType,
 )
+from app_time import now_local_naive
 from config import DATABASE_PATH
 
 
@@ -28,8 +32,11 @@ class Database:
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or str(DATABASE_PATH)
-        self.engine = create_engine(f"sqlite:///{self.db_path}")
-        self.SessionLocal = sessionmaker(bind=self.engine)
+        self.engine = create_engine(
+            f"sqlite:///{self.db_path}",
+            connect_args={"check_same_thread": False, "timeout": 15},
+        )
+        self.SessionLocal = sessionmaker(bind=self.engine, expire_on_commit=False)
 
         # Create tables if they don't exist
         Base.metadata.create_all(self.engine)
@@ -46,11 +53,16 @@ class Database:
                 "provider": "VARCHAR(32) NOT NULL DEFAULT 'resy'",
                 "provider_venue_id": "VARCHAR(255)",
                 "provider_slug": "VARCHAR(255)",
+                "city_slug": "VARCHAR(100)",
             },
             "monitored_reservations": {
                 "watch_group_id": "VARCHAR(64)",
                 "time_start": "VARCHAR(10)",
                 "time_end": "VARCHAR(10)",
+                "status_note": "TEXT",
+            },
+            "scheduled_reservations": {
+                "watch_group_id": "VARCHAR(64)",
             },
             "reservation_history": {
                 "cancelled_at": "DATETIME",
@@ -90,6 +102,31 @@ class Database:
     def get_session(self) -> Session:
         """Get a new database session."""
         return self.SessionLocal()
+
+    # ==================== App settings ====================
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self.get_session() as session:
+            row = session.query(AppSetting).filter_by(key=key).first()
+            return row.value if row and row.value is not None else default
+
+    def set_setting(self, key: str, value: Optional[str]) -> None:
+        with self.get_session() as session:
+            row = session.query(AppSetting).filter_by(key=key).first()
+            if row:
+                row.value = value
+            else:
+                session.add(AppSetting(key=key, value=value))
+            session.commit()
+
+    def get_flag(self, key: str, default: bool) -> bool:
+        raw = self.get_setting(key)
+        if raw is None:
+            return default
+        return raw == "1"
+
+    def set_flag(self, key: str, value: bool) -> None:
+        self.set_setting(key, "1" if value else "0")
 
     # ==================== Credentials ====================
 
@@ -215,6 +252,7 @@ class Database:
         provider: str = "resy",
         provider_venue_id: Optional[str] = None,
         provider_slug: Optional[str] = None,
+        city_slug: Optional[str] = None,
     ) -> Restaurant:
         """Add a new restaurant."""
         provider = (provider or "resy").lower()
@@ -239,6 +277,7 @@ class Database:
                 release_source=release_source,
                 release_note=release_note,
                 url_slug=url_slug,
+                city_slug=city_slug,
             )
             session.add(restaurant)
             session.commit()
@@ -266,10 +305,81 @@ class Database:
         with self.get_session() as session:
             restaurant = session.query(Restaurant).filter_by(id=restaurant_id).first()
             if restaurant:
+                session.query(RestaurantListItem).filter_by(restaurant_id=restaurant_id).delete()
                 session.delete(restaurant)
                 session.commit()
                 return True
             return False
+
+    # ==================== Restaurant lists ====================
+
+    def get_lists(self) -> list[RestaurantList]:
+        with self.get_session() as session:
+            return session.query(RestaurantList).order_by(RestaurantList.created_at).all()
+
+    def get_list(self, list_id: int) -> Optional[RestaurantList]:
+        with self.get_session() as session:
+            return session.query(RestaurantList).filter_by(id=list_id).first()
+
+    def create_list(self, name: str) -> RestaurantList:
+        with self.get_session() as session:
+            row = RestaurantList(name=name)
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return row
+
+    def rename_list(self, list_id: int, name: str) -> None:
+        with self.get_session() as session:
+            row = session.query(RestaurantList).filter_by(id=list_id).first()
+            if row:
+                row.name = name
+                session.commit()
+
+    def delete_list(self, list_id: int) -> None:
+        """Delete a list. The restaurants themselves are kept."""
+        with self.get_session() as session:
+            session.query(RestaurantListItem).filter_by(list_id=list_id).delete()
+            session.query(RestaurantList).filter_by(id=list_id).delete()
+            session.commit()
+
+    def get_list_restaurants(self, list_id: int) -> list[Restaurant]:
+        with self.get_session() as session:
+            return (
+                session.query(Restaurant)
+                .join(RestaurantListItem, RestaurantListItem.restaurant_id == Restaurant.id)
+                .filter(RestaurantListItem.list_id == list_id)
+                .order_by(Restaurant.name)
+                .all()
+            )
+
+    def get_list_counts(self) -> dict[int, int]:
+        with self.get_session() as session:
+            counts: dict[int, int] = {}
+            for item in session.query(RestaurantListItem).all():
+                counts[item.list_id] = counts.get(item.list_id, 0) + 1
+            return counts
+
+    def add_to_list(self, list_id: int, restaurant_id: int) -> bool:
+        """Add a restaurant to a list. Returns False if it was already there."""
+        with self.get_session() as session:
+            exists = (
+                session.query(RestaurantListItem)
+                .filter_by(list_id=list_id, restaurant_id=restaurant_id)
+                .first()
+            )
+            if exists:
+                return False
+            session.add(RestaurantListItem(list_id=list_id, restaurant_id=restaurant_id))
+            session.commit()
+            return True
+
+    def remove_from_list(self, list_id: int, restaurant_id: int) -> None:
+        with self.get_session() as session:
+            session.query(RestaurantListItem).filter_by(
+                list_id=list_id, restaurant_id=restaurant_id
+            ).delete()
+            session.commit()
 
     # ==================== Scheduled Reservations ====================
 
@@ -290,7 +400,7 @@ class Database:
 
     def get_upcoming_snipes(self, hours_ahead: int = 24) -> list[ScheduledReservation]:
         """Get reservations that will snipe in the next N hours."""
-        cutoff = datetime.now() + timedelta(hours=hours_ahead)
+        cutoff = now_local_naive() + timedelta(hours=hours_ahead)
         with self.get_session() as session:
             return (
                 session.query(ScheduledReservation)
@@ -309,6 +419,7 @@ class Database:
         party_size: int,
         snipe_at: datetime,
         preferred_times: Optional[list[dict]] = None,
+        watch_group_id: Optional[str] = None,
     ) -> ScheduledReservation:
         """Schedule a new reservation attempt."""
         with self.get_session() as session:
@@ -318,6 +429,7 @@ class Database:
                 party_size=party_size,
                 snipe_at=snipe_at,
                 preferred_times=json.dumps(preferred_times) if preferred_times else None,
+                watch_group_id=watch_group_id,
                 status=ReservationStatus.PENDING,
             )
             session.add(reservation)
@@ -420,7 +532,7 @@ class Database:
                 manage_reservation_url=manage_reservation_url,
                 target_date=target_date,
                 party_size=party_size,
-                attempted_at=datetime.now(),
+                attempted_at=now_local_naive(),
                 success=success,
                 booked_time=booked_time,
                 resy_token=resy_token,
@@ -464,7 +576,7 @@ class Database:
             )
             if not history:
                 return None
-            history.cancelled_at = datetime.now()
+            history.cancelled_at = now_local_naive()
             history.cancellation_message = message or "Cancelled in Reservation Sniper"
             session.commit()
             session.refresh(history)
@@ -481,17 +593,16 @@ class Database:
         For daily releases: snipe_time = target_date - days_in_advance + release_time
         For weekly releases: more complex calculation based on day of week
         """
-        snipe_date = target_date - timedelta(days=restaurant.days_in_advance)
+        snipe_date = target_date - timedelta(days=restaurant.days_in_advance or 0)
 
-        if restaurant.release_pattern == ReleasePattern.WEEKLY:
-            # Find the right day of the week
-            if restaurant.release_day_of_week is not None:
-                days_until_release = (
-                    restaurant.release_day_of_week - snipe_date.weekday()
-                ) % 7
-                if days_until_release == 0 and datetime.now().date() > snipe_date:
-                    days_until_release = 7
-                snipe_date = snipe_date + timedelta(days=days_until_release)
+        if (
+            restaurant.release_pattern == ReleasePattern.WEEKLY
+            and restaurant.release_day_of_week is not None
+        ):
+            # Weekly releases open a block of dates at once: the date becomes
+            # bookable on the last release day on or before the daily horizon.
+            days_back = (snipe_date.weekday() - restaurant.release_day_of_week) % 7
+            snipe_date = snipe_date - timedelta(days=days_back)
 
         return datetime.combine(snipe_date, restaurant.release_time)
 
@@ -513,6 +624,22 @@ class Database:
             if status:
                 query = query.filter_by(status=status)
             return query.order_by(MonitoredReservation.created_at.desc()).all()
+
+    def get_monitor(self, monitor_id: int) -> Optional[MonitoredReservation]:
+        with self.get_session() as session:
+            return session.query(MonitoredReservation).filter_by(id=monitor_id).first()
+
+    def get_group_monitors(self, group_id: str) -> list[MonitoredReservation]:
+        """All date rows of one watch, oldest date first."""
+        if not group_id:
+            return []
+        with self.get_session() as session:
+            return (
+                session.query(MonitoredReservation)
+                .filter_by(watch_group_id=group_id)
+                .order_by(MonitoredReservation.target_date)
+                .all()
+            )
 
     def add_monitor(
         self,
@@ -554,7 +681,7 @@ class Database:
                 .first()
             )
             if monitor:
-                monitor.last_checked = datetime.now()
+                monitor.last_checked = now_local_naive()
                 monitor.check_count += 1
                 session.commit()
 
@@ -575,10 +702,10 @@ class Database:
                 monitor.status = MonitorStatus.SUCCESS
                 monitor.booked_time = booked_time
                 monitor.resy_token = resy_token
-                monitor.booked_at = datetime.now()
+                monitor.booked_at = now_local_naive()
                 session.commit()
 
-    def cancel_monitor(self, monitor_id: int) -> bool:
+    def cancel_monitor(self, monitor_id: int, note: Optional[str] = None) -> bool:
         """Cancel a monitor."""
         with self.get_session() as session:
             monitor = (
@@ -588,6 +715,8 @@ class Database:
             )
             if monitor and monitor.status == MonitorStatus.ACTIVE:
                 monitor.status = MonitorStatus.CANCELLED
+                if note:
+                    monitor.status_note = note
                 session.commit()
                 return True
             return False
@@ -609,7 +738,7 @@ class Database:
     def expire_old_monitors(self) -> int:
         """Mark monitors with past target dates as expired. Returns count."""
         with self.get_session() as session:
-            today = date.today()
+            today = now_local_naive().date()
             monitors = (
                 session.query(MonitoredReservation)
                 .filter_by(status=MonitorStatus.ACTIVE)
@@ -680,7 +809,7 @@ class Database:
     def clear_old_snipe_logs(self, days: int = 7) -> int:
         """Delete snipe logs older than N days. Returns count deleted."""
         with self.get_session() as session:
-            cutoff = datetime.now() - timedelta(days=days)
+            cutoff = now_local_naive() - timedelta(days=days)
             result = (
                 session.query(SnipeLog)
                 .filter(SnipeLog.timestamp < cutoff)

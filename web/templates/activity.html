@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Activity{% endblock %}
+{% block content %}
+<div class="page-head">
+  <a class="back-link" href="/settings">‹ Settings</a>
+  <h1>Activity</h1>
+  <p>Every booking attempt, and the detailed log from each drop snipe.</p>
+</div>
+
+<div class="section-title" style="margin-top:0"><h2>Booking history</h2></div>
+{% if history %}
+<div class="history-list">
+  {% for h in history %}
+  <article class="history-row">
+    <div class="grow">
+      <div class="watch-restaurant">{{ h.restaurant_name }}</div>
+      <div class="watch-date">
+        {{ h.target_date.strftime('%a, %b %-d') }}{% if h.booked_time %} at {{ h.booked_time|clock }}{% endif %}
+        · {{ h.party_size }} guest{{ '' if h.party_size==1 else 's' }}
+        · {{ provider_labels.get(h.provider or 'resy', h.provider) }}
+      </div>
+      {% if h.provider_confirmation %}<div class="history-note">Confirmation {{ h.provider_confirmation }}</div>{% endif %}
+      {% if h.error_message %}<div class="history-note">{{ h.error_message }}</div>{% endif %}
+      <div class="history-note">Attempted {{ h.attempted_at.strftime('%b %-d, %-I:%M %p') }}</div>
+    </div>
+    {% if h.cancelled_at %}<span class="status">CANCELLED</span>
+    {% elif h.success %}<span class="status booked">BOOKED</span>
+    {% else %}<span class="status failed">MISSED</span>{% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card empty">No booking attempts yet.</div>
+{% endif %}
+
+<div class="section-title"><h2>Drop snipe log</h2></div>
+{% if logs %}
+<div class="log-list">
+  {% for log in logs %}
+  <div class="log-row log-{{ log.log_type.value }}">
+    <span class="log-time">{{ log.timestamp.strftime('%b %-d %H:%M:%S') }}{% if log.elapsed_ms is not none %} +{{ log.elapsed_ms }}ms{% endif %}</span>
+    <span class="log-msg"><b>{{ log.restaurant_name }}</b> {{ log.message }}</span>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card empty">Drop snipes log each step here when they run.</div>
+{% endif %}
+{% endblock %}

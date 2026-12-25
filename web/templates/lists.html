@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Lists{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Lists</h1>
+  <p>Group restaurants, then see which of them has a table at the time you want.</p>
+</div>
+
+{% if lists %}
+  {% for l in lists %}
+  <a class="card list-card" href="/lists/{{ l.id }}">
+    <div class="grow">
+      <strong>{{ l.name }}</strong>
+      <div class="subtle">{{ counts.get(l.id, 0) }} restaurant{{ '' if counts.get(l.id, 0) == 1 else 's' }}</div>
+    </div>
+    <span class="list-chevron" aria-hidden="true">›</span>
+  </a>
+  {% endfor %}
+{% else %}
+  <div class="empty-state">
+    <div class="empty-icon">☰</div>
+    <h3>No lists yet</h3>
+    <p>Make one below, for example “Short list”.</p>
+  </div>
+{% endif %}
+
+<div class="section-title"><h2>New list</h2></div>
+<form class="card list-new" method="post" action="/lists">
+  <input class="input" name="name" maxlength="60" placeholder="List name" aria-label="List name" required>
+  <button class="cta compact" type="submit">Create</button>
+</form>
+{% endblock %}

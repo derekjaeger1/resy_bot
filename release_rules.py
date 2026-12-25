@@ -135,7 +135,11 @@ def _extract_daily_rule(page_text: str, source: str) -> Optional[ReleaseRule]:
     return None
 
 
-def resolve_release_rule(name: str, url_slug: str | None = None) -> ReleaseRule:
+def resolve_release_rule(
+    name: str,
+    url_slug: str | None = None,
+    city_slug: str | None = None,
+) -> ReleaseRule:
     """Resolve a restaurant-specific release rule without user input.
 
     Order:
@@ -147,13 +151,14 @@ def resolve_release_rule(name: str, url_slug: str | None = None) -> ReleaseRule:
     if normalized in KNOWN_RULES:
         return KNOWN_RULES[normalized]
 
-    # Allow suffix/prefix variants such as "Iara New York".
+    # Allow suffixed variants such as "Iara New York", but never match a
+    # different restaurant whose name merely appears inside a known one.
     for key, rule in KNOWN_RULES.items():
-        if key in normalized or normalized in key:
+        if normalized.startswith(key + " "):
             return rule
 
     if url_slug:
-        source = f"https://resy.com/cities/new-york-ny/venues/{url_slug}"
+        source = f"https://resy.com/cities/{city_slug or 'new-york-ny'}/venues/{url_slug}"
         try:
             response = httpx.get(
                 source,

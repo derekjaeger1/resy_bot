@@ -5,32 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f7f6f3">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Sniper">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
-  <link rel="stylesheet" href="/static/app.css?v=20261113-ot1">
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_version }}">
   <title>{% block title %}Reservation Sniper{% endblock %}</title>
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
       <a href="/" class="brand"><i>◎</i>Reservation Sniper</a>
-      <span class="subtle" style="font-size:12px">ET</span>
+      {% if simulation %}<span class="status armed">DEMO MODE</span>{% else %}<span class="subtle topbar-tz">{{ timezone.split('/')[-1].replace('_',' ') }} time</span>{% endif %}
     </header>
-    {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
-    {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+    {% if message %}<div class="flash ok" role="status">{{ message }}</div>{% endif %}
+    {% if error %}<div class="flash err" role="alert">{{ error }}</div>{% endif %}
     {% block content %}{% endblock %}
   </main>
-  <nav class="nav">
+  <nav class="nav" aria-label="Main">
     <div class="navin">
       <a href="/" class="{% if page=='home' %}active{% endif %}"><strong>⌂</strong>Home</a>
       <a href="/new" class="{% if page=='new' %}active{% endif %}"><strong>＋</strong>Watch</a>
+      <a href="/lists" class="{% if page=='lists' %}active{% endif %}"><strong>☰</strong>Lists</a>
       <a href="/settings" class="{% if page=='settings' %}active{% endif %}"><strong>⚙</strong>Settings</a>
     </div>
   </nav>
-  <script src="/static/app.js?v=20261210-ot3"></script>
-  {% block scripts %}{% endblock %}
+  <script src="/static/app.js?v={{ asset_version }}"></script>
 </body>
 </html>
